@@ -1,0 +1,82 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 1 ] || [ -z "$1" ]; then
+    printf '%s\n' "Usage: $0 OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+
+build_image='catthehacker/ubuntu@sha256:da2c57d26339dace39c0ffafc4e9bab1d4226b8d5340c36915c883e2050044a3'
+wheel='cmake-3.31.10-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl'
+wheel_url="https://files.pythonhosted.org/packages/f4/2e/cefc60143950ca1a8dda26d4c8484e6fc406db16e7ca098ebae549de35f9/$wheel"
+wheel_sha='2f766bb46367e5e0559fa33184653754bce044583a06014dcaebf8e6dff8a1f1'
+archive='tacoshell-diagnostic-linux-x86_64.tar.gz'
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
+revision=$(git -C "$root" rev-parse --verify HEAD)
+status=$(git -C "$root" status --porcelain --untracked-files=all)
+if [ -n "$status" ]; then
+    printf '%s\n' 'Packaging requires a clean source checkout.' >&2
+    exit 1
+fi
+(cd "$root" && tools/check-public-tree.sh --history "$revision")
+epoch=$(git -C "$root" show -s --format=%ct "$revision")
+
+mkdir -p -- "$1"
+output=$(CDPATH='' cd -- "$1" && pwd -P)
+if [ -d "$output/$archive" ]; then
+    printf '%s\n' "Archive destination is a directory: $output/$archive" >&2
+    exit 1
+fi
+inputs=$(mktemp -d "${TMPDIR:-/tmp}/tacoshell-package.XXXXXXXX")
+partial=
+trap 'rm -rf -- "$inputs"; if [ -n "$partial" ]; then rm -f -- "$partial"; fi' EXIT
+trap 'exit 1' HUP INT TERM
+
+git -C "$root" archive --format=tar "$revision" > "$inputs/source.tar"
+curl --fail --silent --show-error --location --max-time 90 "$wheel_url" --output "$inputs/$wheel"
+partial=$(mktemp "$output/.tacoshell-package.XXXXXXXX")
+printf 'source=%s\nbuild_image=%s\ncmake_wheel_sha256=%s\n' "$revision" "$build_image" "$wheel_sha" >&2
+
+docker run --rm --platform linux/amd64 --network none -i \
+    --mount "type=bind,source=$inputs,target=/inputs,readonly" \
+    "$build_image" /bin/sh -eu -s -- "$wheel" "$wheel_sha" "$epoch" > "$partial" <<'BUILD'
+export LC_ALL=C TZ=UTC CC=/usr/bin/gcc
+export SOURCE_DATE_EPOCH="$3"
+test "$(uname -m)" = x86_64
+work=$(mktemp -d)
+source="$work/source"
+build="$work/build"
+install="$work/install"
+mkdir -p "$source"
+umask 022
+
+{
+    printf 'source_directory=%s\nbuild_directory=%s\n' "$source" "$build"
+    printf '%s  /inputs/%s\n' "$2" "$1" | sha256sum --check
+    python3 -m pip --disable-pip-version-check install --no-index --no-deps --no-compile \
+        --target "$work/cmake" "/inputs/$1"
+    cmake="$work/cmake/cmake/data/bin/cmake"
+    ctest="$work/cmake/cmake/data/bin/ctest"
+    "$cmake" --version
+    "$CC" --version
+    getconf GNU_LIBC_VERSION
+    python3 --version
+    tar --version
+    gzip --version
+    tar -xf /inputs/source.tar -C "$source"
+    "$cmake" -S "$source" -B "$build" -DCMAKE_BUILD_TYPE=Release
+    "$cmake" --build "$build" --parallel 2
+    "$ctest" --test-dir "$build" --output-on-failure
+    "$cmake" --install "$build" --prefix "$install"
+} >&2
+
+tar --format=ustar --owner=0 --group=0 --numeric-owner --mode=0755 \
+    --mtime="@$SOURCE_DATE_EPOCH" -cf "$work/package.tar" -C "$install" \
+    bin/tacoshell-diagnostic bin/tacoshell-launch
+gzip -n -9 -c "$work/package.tar"
+BUILD
+
+chmod 0644 "$partial"
+mv -f -- "$partial" "$output/$archive"
+printf '%s\n' "$output/$archive"
