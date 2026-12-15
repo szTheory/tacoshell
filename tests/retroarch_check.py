@@ -433,6 +433,13 @@ def until_quit():
 if mode.startswith("env="):
     until_quit()
     sys.exit(0 if os.environ.get("TACO_FAULT", "") == mode[4:] else 3)
+if mode == "homes":
+    until_quit()
+    root = os.path.realpath(os.path.dirname(os.getcwd()))  # the cwd is inside the launch root
+    homes = [os.path.realpath(os.environ.get(name, os.sep)) for name in
+             ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+              "XDG_RUNTIME_DIR")]
+    sys.exit(0 if all(p.startswith(root + os.sep) and os.path.isdir(p) for p in homes) else 3)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 if mode == "leftover":
     subprocess.Popen(["sleep", "60"])
@@ -545,6 +552,9 @@ def check_launch(tool, root):
                 expected = fault if fault in CORE_FAULTS else ""
                 run = launch(f"env={expected}", fault=fault)
                 assert (run.status, run.early_exit) == (0, False), (fault, run)
+            # The default config, data and cache places are disposable too.
+            homes = launch("homes")
+            assert (homes.status, homes.early_exit) == (0, False), homes
             assert controls and all(control.closed for control in controls)
         finally:
             tool.Control = real
@@ -778,6 +788,59 @@ def check_drive(tool, scenario):
         tool.prepare, tool.launch, tool.build_fault_core = real
         for run_root in roots:
             shutil.rmtree(run_root)
+
+
+def check_driver_verdict(tool, scenario):
+    """The exit status follows what the two launches left, and the restart is clean."""
+    real = tool.prepare, tool.launch
+    good_a = {"status": 0, "save": GOOD, "frames": {"before": frame(0), "after": frame(1)}}
+    good_b = {"status": 0, "save": GOOD, "frames": {"restored": frame(1)}}
+    two = b"TSF\x01" + struct.pack("<I", 2)  # usable, but not the expected save
+    # (outcome, launches, what run A left differently, what run B left differently)
+    cases = [
+        ("pass", 2, {}, {}),
+        ("missing-input", 2, {"save": EMPTY, "frames": {"before": frame(0), "after": frame(0)}}, {}),
+        ("blank-frame", 2, {"frames": {"before": frame(0), "after": BLANK}}, {}),
+        ("stale-frame", 2, {"frames": {"before": frame(0), "after": frame(0)}}, {}),
+        ("missing-save", 1, {"save": None}, {}),
+        ("missing-save", 2, {}, {"frames": {"restored": frame(0)}}),
+        ("hang", 1, {"timed_out": True}, {}),
+        ("hang", 2, {}, {"timed_out": True}),
+        ("mismatch", 2, {"save": two}, {"save": two}),
+    ]
+    roots = []
+    try:
+        for expected, launches, changed_a, changed_b in cases:
+            left = [{**good_a, **changed_a}, {**good_b, **changed_b}]
+            started = []
+
+            def launch(launcher, root, *args, **kwargs):
+                roots.append(root)
+                holds = {path.relative_to(root).as_posix(): path.read_bytes()
+                         for path in root.rglob("*") if path.is_file()}
+                started.append((root, holds))
+                (root / "ra.log").write_text("")
+                return tool.Run(**left[len(started) - 1])
+
+            tool.prepare = lambda: (None, scenario, "core", "content")
+            tool.launch = launch
+            out = io.StringIO()
+            with redirect_stdout(out):
+                status = tool.in_container(
+                    Namespace(measure_pacing=False, input="remote", fault=None))
+            text = out.getvalue()
+            verdict = (OUTCOMES[expected], f"outcome: {expected}")
+            assert (status, text.splitlines()[-1]) == verdict, (expected, status, text)
+            assert len(started) == launches, (expected, started)
+            assert started[0][1] == {}, (expected, "run A did not start empty", started)
+            if launches == 2:
+                assert started[1][0] != started[0][0], (expected, "the restart reused run A")
+                assert started[1][1] == {f"saves/{tool.SAVE_NAME}": left[0]["save"]}, (
+                    expected, "the restart holds more or other than run A's save", started[1][1])
+    finally:
+        tool.prepare, tool.launch = real
+        for root in set(roots):
+            shutil.rmtree(root)
 
 
 def check_removal(tool):
@@ -1015,6 +1078,7 @@ def main(tool_path):
     check_prepare(tool)
     check_measure_pacing(tool, scenario, root)
     check_faults(tool)
+    check_driver_verdict(tool, scenario)
     check_drive(tool, scenario)
     check_fault_core(root / "tests" / "retroarch_fault_core.c")
     check_removal(tool)
