@@ -58,7 +58,25 @@ OUTCOMES = {"pass": 0, "harness-error": 2, "hang": 10, "crash": 11, "missing-sav
 
 # Everything the container can see of the checkout. Never the repository root.
 MOUNTS = ("CMakeLists.txt", "include", "src", "tests/fixtures", "tests/scenarios",
-          "tools/retroarch-check", "tools/tacoshell-launch")
+          "tests/retroarch_fault_core.c", "tools/retroarch-check", "tools/tacoshell-launch")
+
+# Failures the check can produce for real, to show that it reports them. The
+# first group lives in the test-only core; the others change only the setup.
+CORE_FAULTS = ("blank", "stale", "no-save", "hang", "hang-close")
+FAULTS = ("no-input", "blank", "stale", "no-save", "drop-save", "hang", "hang-close")
+
+# (case, input mode, fault, expected outcome)
+SELF_TEST_CASES = (
+    ("pass", "remote", None, "pass"),
+    ("pass-xdotool", "xdotool", None, "pass"),
+    ("no-input", "remote", "no-input", "missing-input"),
+    ("blank", "remote", "blank", "blank-frame"),
+    ("stale", "remote", "stale", "stale-frame"),
+    ("no-save", "remote", "no-save", "missing-save"),
+    ("drop-save", "remote", "drop-save", "missing-save"),
+    ("hang", "remote", "hang", "hang"),
+    ("hang-close", "remote", "hang-close", "hang"),
+)
 
 BUILD_DEADLINE = 1200
 COMMAND_PORT = 55355
@@ -265,7 +283,7 @@ def pacing_fps(seconds_for_60, seconds_for_660):
     return (PACING_FRAMES[1] - PACING_FRAMES[0]) / elapsed
 
 
-def frontend_config(root, input_mode="remote", key="x"):
+def frontend_config(root, input_mode="remote", key="x", fault=None):
     """Write the RetroArch configuration of one launch and return its path."""
     settings = {
         "video_driver": "glcore",
@@ -319,6 +337,12 @@ def frontend_config(root, input_mode="remote", key="x"):
     if input_mode == "xdotool":
         # Fallback: a real key press on the X display instead of the remote pad.
         settings.update(input_driver="x", input_player1_a=key, network_remote_enable="false")
+    if fault == "no-input":
+        # The press is sent as usual, but nothing is left to receive it.
+        if input_mode == "xdotool":
+            settings["input_player1_a"] = "nul"
+        else:
+            settings["network_remote_enable"] = "false"
     path = root / "retroarch.cfg"
     path.write_text("".join(f'{key} = "{value}"\n' for key, value in settings.items()),
                     encoding="utf-8")
@@ -412,7 +436,7 @@ def make_root():
     return root
 
 
-def environment(root):
+def environment(root, fault=None):
     env = {name: os.environ[name] for name in ("PATH", "DISPLAY", "XAUTHORITY")
            if name in os.environ}
     env.update(LANG="C.UTF-8", HOME=str(root / "home"),
@@ -421,6 +445,8 @@ def environment(root):
                XDG_CACHE_HOME=str(root / "xdg" / "cache"),
                XDG_STATE_HOME=str(root / "xdg" / "state"),
                XDG_RUNTIME_DIR=str(root / "xdg" / "runtime"))
+    if fault in CORE_FAULTS:
+        env["TACO_FAULT"] = fault
     return env
 
 
@@ -432,19 +458,20 @@ def group_alive(pid):
     return True
 
 
-def start_frontend(root, config, core, content, log, options=()):
+def start_frontend(root, config, core, content, log, options=(), fault=None):
     command = ["retroarch", "--verbose", "--config", str(config), *options,
                "-L", str(core), str(content)]
-    return subprocess.Popen(command, cwd=root / "cwd", env=environment(root), stdout=log,
+    return subprocess.Popen(command, cwd=root / "cwd", env=environment(root, fault), stdout=log,
                             stderr=subprocess.STDOUT, start_new_session=True)
 
 
-def launch(launcher, root, core, content, deadlines, play, input_mode="remote", key="x"):
+def launch(launcher, root, core, content, deadlines, play, input_mode="remote", key="x",
+           fault=None):
     """Start RetroArch, let play(control, child, run) drive it, then quit it."""
     run = Run()
-    config = frontend_config(root, input_mode, key)
+    config = frontend_config(root, input_mode, key, fault)
     with (root / "ra.log").open("wb") as log:
-        child = start_frontend(root, config, core, content, log)
+        child = start_frontend(root, config, core, content, log, fault=fault)
         control = Control()
         try:
             end = time.monotonic() + deadlines.ready_deadline
@@ -498,6 +525,24 @@ def build_core():
     content = media / "keypad-counter.taco"
     shutil.copyfile(source / "tests" / "fixtures" / content.name, content)
     return build / "tacoshell_libretro.so", content
+
+
+def build_fault_core(launcher):
+    """Build the test-only core that fails on request."""
+    source = Path(__file__).resolve().parent.parent
+    core = Path("/tmp/fault/tacoshell_libretro.so")
+    core.parent.mkdir()
+    done = subprocess.run(
+        ["gcc", "-std=c11", "-D_DEFAULT_SOURCE", "-O2", "-fPIC", "-shared", "-Wall", "-Wextra",
+         "-Werror", f"-I{source / 'include'}", f"-I{source / 'src'}", "-isystem", "/opt/libretro",
+         str(source / "tests" / "retroarch_fault_core.c"), str(source / "src" / "session.c"),
+         "-o", str(core)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    if done.returncode != 0:
+        print(done.stdout, file=sys.stderr)
+        raise HarnessError("the fault core did not build")
+    print(f"fault core: sha256={launcher.digest(core)}", flush=True)
+    return core
 
 
 def report(launches):
@@ -559,6 +604,8 @@ def drive(args):
     """Run inside the container: two launches, then one verdict."""
     launcher, scenario, core, content = prepare()
     rows = scenario["rows"]
+    if args.fault in CORE_FAULTS:
+        core = build_fault_core(launcher)
 
     def capture(control, child, run, root, name):
         run.frames[name] = settled_frame(control, child, root / "shots", scenario, rows[name],
@@ -584,14 +631,17 @@ def drive(args):
 
     first_root = make_root()
     keyboard = (args.input, scenario["key"])
-    first = launch(launcher, first_root, core, content, args, before_and_after, *keyboard)
+    first = launch(launcher, first_root, core, content, args, before_and_after, *keyboard,
+                   fault=args.fault)
     second_root, second = None, None
     # A restart proves nothing after a hang, a crash or without a save to restore.
     if (not first.timed_out and first.status == 0 and not first.leftover
             and usable_save(scenario, first.save)):
         second_root = make_root()
-        (second_root / "saves" / SAVE_NAME).write_bytes(first.save)
-        second = launch(launcher, second_root, core, content, args, restored, *keyboard)
+        if args.fault != "drop-save":
+            (second_root / "saves" / SAVE_NAME).write_bytes(first.save)
+        second = launch(launcher, second_root, core, content, args, restored, *keyboard,
+                        fault=args.fault)
 
     for line in (first_root / "ra.log").read_text(errors="replace").splitlines():
         if "llvmpipe" in line:
@@ -650,6 +700,8 @@ def inner_command(args):
                "python3", "-I", "-B", "/src/tools/retroarch-check", "--in-container"]
     for option in ("ready_deadline", "capture_deadline", "quit_deadline", "input"):
         command += ["--" + option.replace("_", "-"), str(getattr(args, option))]
+    if args.fault:
+        command += ["--fault", args.fault]
     if args.measure_pacing:
         command.append("--measure-pacing")
     return command
@@ -693,6 +745,10 @@ def run_container(args, name, image, command):
     return outcome
 
 
+def remove_container(name):
+    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+
+
 def host(args):
     root = Path(__file__).resolve().parent.parent
     name = container_name()
@@ -705,12 +761,16 @@ def host(args):
     for signum in handled:
         signal.signal(signum, interrupt)
     started = False
+    outcome, self_test_passed = None, None
     try:
         if shutil.which("docker") is None:
             raise HarnessError("docker is not installed")
-        uid, gid = os.getuid(), os.getgid()
-        command = docker_run_command(root, name, image, inner_command(args),
-                                     uid or 65534, gid or 65534)
+        uid, gid = os.getuid() or 65534, os.getgid() or 65534
+
+        def command_for(options, name):
+            return docker_run_command(root, name, image, inner_command(options), uid, gid)
+
+        command = command_for(args, name)  # refuses a bad mount before the build
         print(f"image: {image}", flush=True)
         # The Dockerfile arrives on stdin, so the build has no context to leak.
         built = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-t", image, "-"],
@@ -719,7 +779,18 @@ def host(args):
         if built.returncode != 0:
             raise HarnessError("the host image did not build")
         started = True
-        outcome = run_container(args, name, image, command)
+        if args.self_test:
+            self_test_passed = True
+            for case, input_mode, fault, expected in SELF_TEST_CASES:
+                options = argparse.Namespace(**{**vars(args), "input": input_mode, "fault": fault})
+                name, started = container_name(), True
+                actual = run_container(options, name, image, command_for(options, name))
+                remove_container(name)
+                started = False  # nothing left for the cleanup below
+                print(f"self-test: {case} expected {expected} got {actual}", flush=True)
+                self_test_passed = self_test_passed and actual == expected
+        else:
+            outcome = run_container(args, name, image, command)
     except Interrupted as error:
         print(f"retroarch-check: interrupted by signal {error.args[0]}", file=sys.stderr)
         outcome = "harness-error"
@@ -730,9 +801,12 @@ def host(args):
         for signum in handled:
             signal.signal(signum, signal.SIG_IGN)
         if started:
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+            remove_container(name)
     if outcome is None:
-        return 0
+        if self_test_passed is None:  # a measurement has no verdict
+            return 0
+        print(f"self-test: {'ok' if self_test_passed else 'failed'}", flush=True)
+        return 0 if self_test_passed else 1
     print(f"outcome: {outcome}", flush=True)
     return OUTCOMES[outcome]
 
@@ -756,6 +830,10 @@ def main(argv=None):
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--measure-pacing", action="store_true",
                        help="report the frame rate instead of checking the fixture")
+    modes.add_argument("--fault", choices=FAULTS,
+                       help="produce one failure on purpose, to see the check report it")
+    modes.add_argument("--self-test", action="store_true",
+                       help="run the pass cases and every fault and compare the outcomes")
     args = parser.parse_args(argv)
     return in_container(args) if args.in_container else host(args)
 

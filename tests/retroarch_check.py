@@ -504,6 +504,14 @@ def check_faults(tool):
         assert tool.OUTCOMES[outcome] == code, outcome
 
 
+def check_fault_core(path):
+    # A whole launch can be over in fewer than 30 frames, so a hang counted in
+    # frames let the run pass. The test core must hang on an event the check
+    # causes. Only the self-test can show the hang itself.
+    source = path.read_text(encoding="utf-8")
+    assert re.search(r'faulted\("hang"\) &&\s*host_input\(', source), "hang is not tied to the press"
+
+
 def check_drive(tool, scenario):
     """Check which core each fault runs and what the restart is given."""
     real = tool.prepare, tool.launch, tool.build_fault_core
@@ -707,6 +715,7 @@ def main(tool_path):
     check_launch(tool, root)
     check_faults(tool)
     check_drive(tool, scenario)
+    check_fault_core(root / "tests" / "retroarch_fault_core.c")
     check_host(tool_path, root)
     print("retroarch_check: ok")
 
