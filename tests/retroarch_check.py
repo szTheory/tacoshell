@@ -50,6 +50,11 @@ elif args[0] == "rm" and mode == "sleep":
     open(os.environ["STANDIN_CLEANUP"], "w").close()
     time.sleep(0.5)
 elif args[0] == "run":
+    if mode.startswith("pacing"):
+        print("pacing: 60.0 fps")
+        if mode == "pacing-pass":
+            print("outcome: pass")
+        sys.exit(1 if mode == "pacing-exit1" else 0)
     if mode == "silent":
         sys.exit(0)
     if mode.startswith("say:"):
@@ -341,11 +346,28 @@ def check_docker_command(tool, root):
             assert refused(copy), linked
 
 
+def check_pacing(tool):
+    assert tool.pacing_fps(1.0, 11.0) == 60.0
+    assert tool.pacing_fps(2.5, 3.0) == 1200.0
+    for short, long in ((2.0, 2.0), (3.0, 2.0)):
+        assert raises(tool.HarnessError, tool.pacing_fps, short, long), (short, long)
+
+
 def check_config(tool):
     with TemporaryDirectory() as temporary:
         root = Path(temporary)
-        lines = tool.frontend_config(root).read_text(encoding="utf-8").splitlines()
-        settings = dict(re.fullmatch(r'(\w+) = "(.*)"', line).groups() for line in lines)
+
+        def read(*options):
+            lines = tool.frontend_config(root, *options).read_text(encoding="utf-8").splitlines()
+            return dict(re.fullmatch(r'(\w+) = "(.*)"', line).groups() for line in lines)
+
+        keyboard = read("xdotool", "x")
+        assert keyboard["input_driver"] == "x" and keyboard["input_player1_a"] == "x"
+        assert keyboard["network_remote_enable"] == "false"
+        for settings in (read(), read("remote", "x")):
+            assert "input_driver" not in settings and "input_player1_a" not in settings
+            assert settings["network_remote_enable"] == "true"
+        settings = read()
         expected = {
             "video_driver": "glcore", "video_gpu_screenshot": "true",
             "vrr_runloop_enable": "true", "auto_screenshot_filename": "false",
@@ -517,6 +539,22 @@ def check_host(tool_path, root):
                 else:
                     assert [call[0] for call in calls] == ["build"], calls
 
+        child = start("pacing", "--measure-pacing", "--input", "xdotool")
+        out, err = child.communicate(timeout=30)
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        assert child.returncode == 0, (child.returncode, out, err)
+        assert "pacing: 60.0 fps" in out.splitlines() and "outcome:" not in out, out
+        (run,) = [call for call in calls if call[0] == "run"]
+        assert "--measure-pacing" in run and run[run.index("--input") + 1] == "xdotool", run
+        for mode in ("silent", "pass", "pacing-exit1", "pacing-pass"):
+            assert finish(start(mode, "--measure-pacing"))[0] == 2, mode
+        for name in ("hang", "crash"):
+            assert finish(start(f"say:{name}", "--measure-pacing"))[0] == OUTCOMES[name], name
+
+        child = start("pass", "--input", "gamepad")
+        out, err = child.communicate(timeout=30)
+        assert child.returncode == 2 and "--input" in err and not log.exists(), (out, err)
+
         empty = base / "empty"
         empty.mkdir()
         status, calls = finish(start("pass", path=str(empty)))
@@ -534,6 +572,7 @@ def main(tool_path):
     check_control(tool)
     check_docker_command(tool, root)
     check_config(tool)
+    check_pacing(tool)
     check_dockerfile(tool)
     check_launch(tool, root)
     check_host(tool_path, root)
