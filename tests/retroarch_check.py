@@ -793,6 +793,18 @@ def check_removal(tool):
         with redirect_stderr(err):
             tool.remove_container("tacoshell-ra-stalled")
         assert "could not remove tacoshell-ra-stalled" in err.getvalue()
+
+        # Only a removal that did not and will not happen is worth a warning.
+        for message, warned in (
+                ("Error: No such container: x", False),
+                ("Error response from daemon: removal of container x is already in progress", False),
+                ("Error response from daemon: cannot remove", True)):
+            tool.subprocess.run = lambda command, **kwargs: subprocess.CompletedProcess(
+                command, 1, b"", message.encode())
+            err = io.StringIO()
+            with redirect_stderr(err):
+                tool.remove_container("tacoshell-ra-gone")
+            assert ("could not remove" in err.getvalue()) == warned, message
     finally:
         tool.subprocess.run = real
 

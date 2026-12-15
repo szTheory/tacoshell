@@ -772,8 +772,9 @@ def remove_container(name):
         problem = str(error)
     else:
         problem = done.stderr.decode("utf-8", "replace").strip()
-        # --rm usually got there first; some Docker versions call that an error.
-        if done.returncode == 0 or "No such container" in problem:
+        # --rm usually got there first, or is still at it after a kill.
+        done_elsewhere = ("No such container", "is already in progress")
+        if done.returncode == 0 or any(text in problem for text in done_elsewhere):
             return
     print(f"retroarch-check: could not remove {name}: {problem}", file=sys.stderr)
 
