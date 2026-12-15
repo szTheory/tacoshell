@@ -763,7 +763,17 @@ def run_container(args, name, image, command):
 
 
 def remove_container(name):
-    subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    """Remove a container, reporting a failure without replacing the verdict."""
+    try:
+        done = subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        problem = str(error)
+    else:
+        problem = done.stderr.decode("utf-8", "replace").strip()
+        # --rm usually got there first; some Docker versions call that an error.
+        if done.returncode == 0 or "No such container" in problem:
+            return
+    print(f"retroarch-check: could not remove {name}: {problem}", file=sys.stderr)
 
 
 def host(args):

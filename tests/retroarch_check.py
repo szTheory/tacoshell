@@ -53,10 +53,14 @@ if args[0] == "build":
         sys.exit(1)
     if mode == "build-sleep":
         hold()
+elif args[0] == "rm" and mode.endswith("rm-fails"):
+    sys.exit("Error response from daemon: cannot remove")
 elif args[0] == "rm" and mode == "sleep":
     open(os.environ["STANDIN_CLEANUP"], "w").close()
     time.sleep(0.5)
 elif args[0] == "run":
+    if mode == "rm-gone":
+        os.unlink(sys.argv[0])  # docker cannot even be started for the removal
     if mode.startswith("pacing"):
         print("pacing: 60.0 fps")
         if mode == "pacing-pass":
@@ -753,6 +757,23 @@ def check_drive(tool, scenario):
             shutil.rmtree(run_root)
 
 
+def check_removal(tool):
+    """A removal that fails is reported and never raised."""
+    real = tool.subprocess.run
+
+    def stalled(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    tool.subprocess.run = stalled
+    try:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            tool.remove_container("tacoshell-ra-stalled")
+        assert "could not remove tacoshell-ra-stalled" in err.getvalue()
+    finally:
+        tool.subprocess.run = real
+
+
 def check_host(tool_path, root):
     """Drive the host side against a stand-in docker."""
     with TemporaryDirectory() as temporary:
@@ -805,6 +826,22 @@ def check_host(tool_path, root):
             assert finish(start(mode))[0] == 2, mode
         # For a non-pass the printed line decides over the container exit status.
         assert finish(start("say:stale-frame"))[0] == 15
+
+        # A removal that fails is reported, and the verdict still ends the output.
+        for mode, path in (("rm-fails", None), ("rm-gone", str(base))):
+            saved = standin.read_text()
+            child = start(mode, path=path)
+            out, err = child.communicate(timeout=30)
+            standin.write_text(saved)
+            standin.chmod(0o700)
+            assert child.returncode == 0 and out.splitlines()[-1] == "outcome: pass", (out, err)
+            assert "could not remove tacoshell-ra-" in err and "Traceback" not in err, err
+
+        # In the self-test too: every case still gets its line and the summary.
+        child = start("self-test-rm-fails", "--self-test")
+        out, err = child.communicate(timeout=30)
+        assert child.returncode == 0 and out.splitlines()[-1] == "self-test: ok", (out, err)
+        assert err.count("could not remove") == 9 and "Traceback" not in err, err
 
         status, calls = finish(start("build-fail"))
         assert status == 2 and [call[0] for call in calls] == ["build"], calls
@@ -944,6 +981,7 @@ def main(tool_path):
     check_faults(tool)
     check_drive(tool, scenario)
     check_fault_core(root / "tests" / "retroarch_fault_core.c")
+    check_removal(tool)
     check_host(tool_path, root)
     print("retroarch_check: ok")
 
