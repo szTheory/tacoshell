@@ -193,6 +193,8 @@ def check_classify(tool, scenario):
         ("crash", first(status=-11), second()),
         ("crash", first(), second(status=1)),
         ("crash", first(leftover=True), second()),
+        ("crash", first(early_exit=True), second()),
+        ("crash", first(), second(early_exit=True)),
         ("crash", first(status=-11, save=None, frames={"before": BLANK}), None),
         ("missing-save", first(save=None), None),
         ("missing-save", first(save=GOOD[:7]), second()),
@@ -420,14 +422,23 @@ def check_dockerfile(tool):
 FRONTEND = """
 import os, signal, subprocess, sys, time
 mode = sys.argv[-1]
+def until_quit():
+    while not os.path.exists("quit"):  # FakeControl.quit creates it
+        time.sleep(0.02)
+
 if mode.startswith("env="):
+    until_quit()
     sys.exit(0 if os.environ.get("TACO_FAULT", "") == mode[4:] else 3)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 if mode == "leftover":
     subprocess.Popen(["sleep", "60"])
-    time.sleep(0.5)
+    until_quit()
 elif mode == "clean":
+    until_quit()
+elif mode == "unasked":
     time.sleep(0.5)
+elif mode == "lingering":
+    time.sleep(2)  # leaves on its own, after it stopped answering
 else:
     time.sleep(60)
 """
@@ -437,6 +448,7 @@ def check_launch(tool, root):
     """Drive launch() against a stand-in frontend and a stand-in control."""
     launcher = tool.load_launcher(root / "tools" / "tacoshell-launch")
     controls = []
+    state = {}
 
     class FakeControl:
         def __init__(self):
@@ -446,10 +458,10 @@ def check_launch(tool, root):
 
         def version(self, timeout):
             time.sleep(0.3)  # long enough for the stand-in to install its handler
-            return self.reply
+            return None if state["deaf"] else self.reply
 
         def quit(self):
-            pass
+            state["quit"].touch()
 
         def close(self):
             self.closed = True
@@ -462,10 +474,12 @@ def check_launch(tool, root):
         tool.Control = FakeControl
         os.environ["PATH"] = f"{temporary}{os.pathsep}{path}"
 
-        def launch(mode, quit_deadline=5.0, play=lambda control, child, run: None, fault=None):
+        def launch(mode, quit_deadline=5.0, play=lambda control, child, run: None, fault=None,
+                   ready_deadline=10.0):
             run_root = tool.make_root()
+            state.update(deaf=False, quit=run_root / "cwd" / "quit")
             try:
-                deadlines = Namespace(ready_deadline=10.0, quit_deadline=quit_deadline)
+                deadlines = Namespace(ready_deadline=ready_deadline, quit_deadline=quit_deadline)
                 return tool.launch(launcher, run_root, "core.so", mode, deadlines, play,
                                    fault=fault)
             finally:
@@ -474,6 +488,29 @@ def check_launch(tool, root):
         try:
             clean = launch("clean")
             assert (clean.timed_out, clean.status, clean.leftover) == (False, 0, False), clean
+            assert not clean.early_exit, clean
+
+            # Exit 0 that nobody asked for, right after the last capture.
+            def exits(control, child, run):
+                child.wait(timeout=10)
+
+            unasked = launch("unasked", play=exits)
+            assert (unasked.status, unasked.early_exit) == (0, True), unasked
+
+            # The same while the process is still there but no longer answers.
+            def stops_answering(control, child, run):
+                state["deaf"] = True
+
+            lingering = launch("lingering", play=stops_answering)
+            assert (lingering.status, lingering.early_exit) == (0, True), lingering
+            assert launch("play-hang", play=stops_answering, ready_deadline=1.0).timed_out
+
+            # And when a capture notices that the frontend is gone.
+            def capture_exit(control, child, run):
+                child.wait(timeout=10)
+                raise tool.Exited
+
+            assert launch("unasked", play=capture_exit).early_exit
             # Exit 0 after the check had to send SIGTERM is still a hang.
             stuck = launch("close-hang", quit_deadline=1.0)
             assert (stuck.timed_out, stuck.status) == (True, 0), stuck
@@ -484,11 +521,13 @@ def check_launch(tool, root):
             assert launch("play-hang", play=capture_deadline).timed_out
             leftover = launch("leftover")
             assert (leftover.status, leftover.leftover) == (0, True), leftover
+            assert not leftover.early_exit, leftover
             # Only a fault of the test core reaches the frontend's environment.
             for fault in (None, *FAULTS):
                 expected = fault if fault in CORE_FAULTS else ""
-                assert launch(f"env={expected}", fault=fault).status == 0, fault
-            assert len(controls) == 12 and all(control.closed for control in controls)
+                run = launch(f"env={expected}", fault=fault)
+                assert (run.status, run.early_exit) == (0, False), (fault, run)
+            assert controls and all(control.closed for control in controls)
         finally:
             tool.Control = real
             os.environ["PATH"] = path
@@ -552,6 +591,15 @@ def check_drive(tool, scenario):
     tool.launch = launch
     tool.build_fault_core = lambda launcher: "fault-core"
     try:
+        for unclean in ({"timed_out": True}, {"status": 1}, {"leftover": True},
+                        {"early_exit": True}):
+            seen.clear()
+            tool.launch = lambda *args, **kwargs: launch(*args, **kwargs).__class__(
+                **{"status": 0, "save": GOOD, **unclean})
+            with redirect_stdout(io.StringIO()):
+                tool.drive(Namespace(input="remote", fault=None))
+            assert len(seen) == 1, (unclean, seen)
+        tool.launch = launch
         for fault in (None, *FAULTS):
             seen.clear()
             with redirect_stdout(io.StringIO()):

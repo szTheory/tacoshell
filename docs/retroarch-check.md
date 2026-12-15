@@ -79,7 +79,7 @@ the snapshot of that date.
 | `pass` | 0 | Input, picture and restored save all matched |
 | `harness-error` | 2 | The check could not give a verdict: Docker, build, driver or interrupt |
 | `hang` | 10 | A step or the container overran its deadline |
-| `crash` | 11 | RetroArch exited with a failure or left a process behind |
+| `crash` | 11 | RetroArch exited with a failure or before it was asked to, or left a process behind |
 | `missing-save` | 12 | No usable save, or the restart did not restore it |
 | `missing-input` | 13 | The save shows that the press never arrived |
 | `blank-frame` | 14 | A captured picture was a single colour |
@@ -153,10 +153,13 @@ Every wait has a limit, in seconds, above 0 and at most 3600.
 
 | Flag | Default | Limits |
 | --- | --- | --- |
-| `--ready-deadline` | 30 | Waiting for RetroArch to answer after start |
+| `--ready-deadline` | 30 | Waiting for RetroArch to answer, after start and again before quit |
 | `--capture-deadline` | 10 | Waiting for one screenshot |
 | `--quit-deadline` | 10 | Waiting for exit after the quit command |
 | `--container-deadline` | 120 | One whole container run, enforced from the host |
+
+After the last capture RetroArch must answer once more before it is told to
+quit. One that left on its own is `crash`, even with exit status 0.
 
 A RetroArch that had to be signalled is reported as `hang`, also when it then
 exits cleanly. When the container deadline passes, the script kills its own

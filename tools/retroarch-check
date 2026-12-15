@@ -119,6 +119,7 @@ class Run:
     leftover: bool = False
     save: Optional[bytes] = None
     frames: dict = field(default_factory=dict)
+    early_exit: bool = False
 
 
 def load_scenario(path):
@@ -249,7 +250,7 @@ def classify(scenario, first, second):
     # deadline and the exit status outrank what the run left behind.
     if any(run.timed_out for run in runs):
         return "hang"
-    if any(run.status != 0 or run.leftover for run in runs):
+    if any(run.status != 0 or run.leftover or run.early_exit for run in runs):
         return "crash"
     if not usable_save(scenario, first.save):
         return "missing-save"
@@ -465,6 +466,21 @@ def start_frontend(root, config, core, content, log, options=(), fault=None):
                             stderr=subprocess.STDOUT, start_new_session=True)
 
 
+def await_version(control, child, deadline):
+    """Wait until the running frontend answers with the pinned version."""
+    end = time.monotonic() + deadline
+    while True:
+        if child.poll() is not None:
+            raise Exited
+        reply = control.version(0.2)
+        if reply == FRONTEND_VERSION:
+            return
+        if reply is not None:
+            raise HarnessError(f"unexpected frontend version {reply!r}")
+        if time.monotonic() >= end:
+            raise Deadline
+
+
 def launch(launcher, root, core, content, deadlines, play, input_mode="remote", key="x",
            fault=None):
     """Start RetroArch, let play(control, child, run) drive it, then quit it."""
@@ -474,18 +490,16 @@ def launch(launcher, root, core, content, deadlines, play, input_mode="remote", 
         child = start_frontend(root, config, core, content, log, fault=fault)
         control = Control()
         try:
-            end = time.monotonic() + deadlines.ready_deadline
-            while True:
-                if child.poll() is not None:
-                    raise Exited
-                reply = control.version(0.2)
-                if reply == FRONTEND_VERSION:
-                    break
-                if reply is not None:
-                    raise HarnessError(f"unexpected frontend version {reply!r}")
-                if time.monotonic() >= end:
-                    raise Deadline
+            await_version(control, child, deadlines.ready_deadline)
             play(control, child, run)
+            # A frontend leaving on its own can exit 0 with every witness intact,
+            # so it must still answer before it is asked to quit. The new socket
+            # holds no queued reply.
+            probe = Control()
+            try:
+                await_version(probe, child, deadlines.ready_deadline)
+            finally:
+                probe.close()
             control.quit()
             try:
                 child.wait(timeout=deadlines.quit_deadline)
@@ -494,7 +508,7 @@ def launch(launcher, root, core, content, deadlines, play, input_mode="remote", 
         except Deadline:
             run.timed_out = True
         except Exited:
-            pass
+            run.early_exit = True
         finally:
             control.close()
             if child.poll() is None:
@@ -549,7 +563,8 @@ def report(launches):
     """Explain a non-pass. Prefixes keep log text from looking like a verdict."""
     for label, root, run in launches:
         print(f"run {label}: timed_out={run.timed_out} status={run.status} "
-              f"leftover={run.leftover} save={run.save.hex() if run.save else None}")
+              f"leftover={run.leftover} early_exit={run.early_exit} "
+              f"save={run.save.hex() if run.save else None}")
         log = root / "ra.log"
         if log.is_file():
             for line in log.read_text(errors="replace").splitlines()[-40:]:
@@ -635,7 +650,7 @@ def drive(args):
                    fault=args.fault)
     second_root, second = None, None
     # A restart proves nothing after a hang, a crash or without a save to restore.
-    if (not first.timed_out and first.status == 0 and not first.leftover
+    if (not first.timed_out and first.status == 0 and not first.leftover and not first.early_exit
             and usable_save(scenario, first.save)):
         second_root = make_root()
         if args.fault != "drop-save":
