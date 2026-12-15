@@ -1,7 +1,7 @@
 """Check the retroarch-check verdict, readers, commands and host deadline without Docker."""
 
 from argparse import Namespace
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -448,17 +448,17 @@ def check_launch(tool, root):
     """Drive launch() against a stand-in frontend and a stand-in control."""
     launcher = tool.load_launcher(root / "tools" / "tacoshell-launch")
     controls = []
-    state = {}
+    state = {"reply": "1.22.2"}
 
     class FakeControl:
         def __init__(self):
             controls.append(self)
-            self.reply = "1.22.2"
             self.closed = False
 
         def version(self, timeout):
             time.sleep(0.3)  # long enough for the stand-in to install its handler
-            return None if state["deaf"] else self.reply
+            assert time.monotonic() < state.get("guard", float("inf")), "no ready deadline"
+            return None if state["deaf"] else state["reply"]
 
         def quit(self):
             state["quit"].touch()
@@ -515,6 +515,20 @@ def check_launch(tool, root):
             stuck = launch("close-hang", quit_deadline=1.0)
             assert (stuck.timed_out, stuck.status) == (True, 0), stuck
 
+            # A frontend of another version is refused before it is driven.
+            state["reply"] = "1.21.0"
+            played = []
+            assert raises(tool.HarnessError, launch, "clean", 5.0,
+                          lambda *args: played.append(args))
+            assert not played
+            # One that never answers is given up on.
+            state["reply"] = None
+            guard = time.monotonic() + 8
+            state["guard"] = guard
+            silent = launch("play-hang", ready_deadline=1.0)
+            assert silent.timed_out, silent
+            state.update(reply="1.22.2", guard=float("inf"))
+
             def capture_deadline(control, child, run):
                 raise tool.Deadline
 
@@ -545,14 +559,141 @@ class Child:
         return self.status
 
 
-def check_capture_deadline(tool):
-    class Silent:
-        def screenshot(self):
-            pass
+def shot(row):
+    """The PNG file of a fixture frame."""
+    width, height, pixels = frame(row)
+    rows = [pixels[y * width * 3:(y + 1) * width * 3] for y in range(height)]
+    return png(width, rows, [0] * height)
 
+
+class Camera:
+    """Answer each screenshot request with the next file; None writes nothing."""
+
+    def __init__(self, shots, path, *files):
+        self.path, self.files = path, list(files)
+        self.shots = shots
+
+    def screenshot(self):
+        self.shots += 1
+        data = self.files.pop(0) if len(self.files) > 1 else self.files[0]
+        if data is not None:
+            self.path.write_bytes(data)
+
+
+def check_capture(tool, scenario):
+    window = tool.SETTLE_WINDOW
     with TemporaryDirectory() as temporary:
         shots = Path(temporary)
-        assert raises(tool.Deadline, tool.screenshot, Silent(), Child(), shots, 0.3)
+        path = shots / tool.SHOT_NAME
+
+        def capture(*files, child=None):
+            camera = Camera(0, path, *files)
+            return tool.screenshot(camera, child or Child(), shots, 0.3)
+
+        assert capture(shot(1)) == frame(1) and not path.exists()
+        # A missing and an unfinished file both end at the deadline.
+        for data in (None, shot(1)[:40]):
+            assert raises(tool.Deadline, capture, data), data
+        # An earlier screenshot is never read as the new one.
+        path.write_bytes(shot(2))
+        assert raises(tool.Deadline, capture, None)
+        path.write_bytes(shot(2))
+        assert capture(shot(1)) == frame(1)
+        assert raises(tool.Exited, lambda: capture(None, child=Child(status=0)))
+
+        def settled(*files):
+            camera = Camera(0, path, *files)
+            return tool.settled_frame(camera, Child(), shots, scenario, 1, 0.3), camera.shots
+
+        try:
+            # A frame from before the change is retried, not judged.
+            assert settled(shot(0), shot(0), shot(1)) == (frame(1), 3)
+            tool.SETTLE_WINDOW = 0.2
+            last, taken = settled(shot(0))
+            assert last == frame(0) and taken > 1, taken
+        finally:
+            tool.SETTLE_WINDOW = window
+
+
+def check_in_container(tool):
+    """An error inside the container is never a verdict about the fixture."""
+    real = tool.drive, tool.measure_pacing
+
+    def broken(*args):
+        raise RuntimeError("broken driver")
+
+    tool.drive = tool.measure_pacing = broken
+    try:
+        for measure in (False, True):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                status = tool.in_container(Namespace(measure_pacing=measure, input="remote"))
+            assert (status, out.getvalue()) == (2, "outcome: harness-error\n"), out.getvalue()
+            assert "broken driver" in err.getvalue()
+    finally:
+        tool.drive, tool.measure_pacing = real
+
+
+def check_prepare(tool):
+    """The frontend binary is checked before anything is built from or run on it."""
+    real = tool.load_launcher, tool.build_core
+    checked, built = [], []
+
+    class Unpinned:
+        def check_identity(self, *args):
+            checked.append(args)
+            raise ValueError("unpinned binary")
+
+        def digest(self, path):
+            return "0" * 64
+
+    tool.load_launcher = lambda path: Unpinned()
+    tool.build_core = lambda: (built.append(True), ("core", "content"))[1]
+    try:
+        with redirect_stdout(io.StringIO()):
+            assert raises(ValueError, tool.prepare)
+        assert checked == [(Path("/usr/bin/retroarch"), tool.BINARY_SHA256, "retroarch")], checked
+        assert not built
+    finally:
+        tool.load_launcher, tool.build_core = real
+
+
+def check_measure_pacing(tool, scenario, root):
+    real = tool.prepare, tool.start_frontend, tool.make_root, tool.PACING_DEADLINE
+    launcher = tool.load_launcher(root / "tools" / "tacoshell-launch")
+    roots = []
+
+    def make_root():
+        roots.append(real[2]())
+        return roots[-1]
+
+    def measure(script):
+        def start(run_root, config, core, content, log, options=(), fault=None):
+            frames = int(options[0].removeprefix("--max-frames="))
+            return subprocess.Popen([sys.executable, "-c", script, str(frames)], stdout=log,
+                                    start_new_session=True)
+
+        tool.start_frontend = start
+        out = io.StringIO()
+        with redirect_stdout(out):
+            name = tool.measure_pacing()
+        return name, out.getvalue()
+
+    tool.prepare = lambda: (launcher, scenario, "core", "content")
+    tool.make_root = make_root
+    paced = "import sys, time; time.sleep(int(sys.argv[1]) / 1000)"
+    try:
+        name, out = measure(paced)
+        assert name is None and re.fullmatch(r"pacing: [0-9]+\.[0-9] fps\n", out), (name, out)
+        name, out = measure(paced + "; sys.exit(3)")
+        assert name == "crash" and "pacing:" not in out, (name, out)
+        tool.PACING_DEADLINE = 0.3
+        name, out = measure("import time; time.sleep(60)")
+        assert name == "hang" and "pacing:" not in out, (name, out)
+    finally:
+        tool.prepare, tool.start_frontend, tool.make_root, tool.PACING_DEADLINE = real
+        for run_root in roots:
+            shutil.rmtree(run_root)
 
 
 def check_faults(tool):
@@ -796,7 +937,10 @@ def main(tool_path):
     check_pacing(tool)
     check_dockerfile(tool)
     check_launch(tool, root)
-    check_capture_deadline(tool)
+    check_capture(tool, scenario)
+    check_in_container(tool)
+    check_prepare(tool)
+    check_measure_pacing(tool, scenario, root)
     check_faults(tool)
     check_drive(tool, scenario)
     check_fault_core(root / "tests" / "retroarch_fault_core.c")
