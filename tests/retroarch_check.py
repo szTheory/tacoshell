@@ -1,10 +1,12 @@
 """Check the retroarch-check verdict, readers, commands and host deadline without Docker."""
 
 from argparse import Namespace
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 import importlib.machinery
 import importlib.util
+import inspect
+import io
 import itertools
 import json
 import os
@@ -28,6 +30,11 @@ GOOD = b"TSF\x01" + struct.pack("<I", 1)
 EMPTY = b"TSF\x01" + struct.pack("<I", 0)
 MARKER = bytes.fromhex("e8ac32")
 BACKGROUND = bytes.fromhex("152333")
+# What each produced failure must be reported as, and the exit code it must give.
+FAULTS = {"no-input": ("missing-input", 13), "blank": ("blank-frame", 14),
+          "stale": ("stale-frame", 15), "no-save": ("missing-save", 12),
+          "drop-save": ("missing-save", 12), "hang": ("hang", 10), "hang-close": ("hang", 10)}
+CORE_FAULTS = ("blank", "stale", "no-save", "hang", "hang-close")
 
 STANDIN = """
 import json, os, sys, time
@@ -57,6 +64,15 @@ elif args[0] == "run":
         sys.exit(1 if mode == "pacing-exit1" else 0)
     if mode == "silent":
         sys.exit(0)
+    if mode.startswith("self-test"):
+        fault = args[args.index("--fault") + 1] if "--fault" in args else None
+        name = {"no-input": "missing-input", "blank": "blank-frame", "stale": "stale-frame",
+                "no-save": "missing-save", "drop-save": "missing-save", "hang": "hang",
+                "hang-close": "hang"}.get(fault, "pass")
+        if mode == "self-test-wrong" and fault == "stale":
+            name = "pass"
+        print("outcome: " + name)
+        sys.exit(0 if name == "pass" else 1)
     if mode.startswith("say:"):
         print("outcome: " + mode[4:])
         sys.exit(1)
@@ -311,7 +327,7 @@ def check_docker_command(tool, root):
     assert not any(flag in command for flag in ("-v", "--volume", "--privileged"))
 
     allowed = ["CMakeLists.txt", "include", "src", "tests/fixtures", "tests/scenarios",
-               "tools/retroarch-check", "tools/tacoshell-launch"]
+               "tests/retroarch_fault_core.c", "tools/retroarch-check", "tools/tacoshell-launch"]
     mounts = [command[i + 1] for i, value in enumerate(command) if value == "--mount"]
     assert mounts == [f"type=bind,source={root / path},target=/src/{path},readonly"
                       for path in allowed]
@@ -367,6 +383,13 @@ def check_config(tool):
         for settings in (read(), read("remote", "x")):
             assert "input_driver" not in settings and "input_player1_a" not in settings
             assert settings["network_remote_enable"] == "true"
+        # A blocked press: the check still sends it, but nothing receives it.
+        blocked = read("remote", "x", "no-input")
+        assert blocked == {**read(), "network_remote_enable": "false"}
+        assert read("xdotool", "x", "no-input") == {**keyboard, "input_player1_a": "nul"}
+        for fault in FAULTS:
+            if fault != "no-input":
+                assert read("remote", "x", fault) == read(), fault
         settings = read()
         expected = {
             "video_driver": "glcore", "video_gpu_screenshot": "true",
@@ -393,8 +416,10 @@ def check_dockerfile(tool):
 
 
 FRONTEND = """
-import signal, subprocess, sys, time
+import os, signal, subprocess, sys, time
 mode = sys.argv[-1]
+if mode.startswith("env="):
+    sys.exit(0 if os.environ.get("TACO_FAULT", "") == mode[4:] else 3)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 if mode == "leftover":
     subprocess.Popen(["sleep", "60"])
@@ -435,11 +460,12 @@ def check_launch(tool, root):
         tool.Control = FakeControl
         os.environ["PATH"] = f"{temporary}{os.pathsep}{path}"
 
-        def launch(mode, quit_deadline=5.0, play=lambda control, child, run: None):
+        def launch(mode, quit_deadline=5.0, play=lambda control, child, run: None, fault=None):
             run_root = tool.make_root()
             try:
                 deadlines = Namespace(ready_deadline=10.0, quit_deadline=quit_deadline)
-                return tool.launch(launcher, run_root, "core.so", mode, deadlines, play)
+                return tool.launch(launcher, run_root, "core.so", mode, deadlines, play,
+                                   fault=fault)
             finally:
                 shutil.rmtree(run_root)
 
@@ -456,10 +482,54 @@ def check_launch(tool, root):
             assert launch("play-hang", play=capture_deadline).timed_out
             leftover = launch("leftover")
             assert (leftover.status, leftover.leftover) == (0, True), leftover
-            assert len(controls) == 4 and all(control.closed for control in controls)
+            # Only a fault of the test core reaches the frontend's environment.
+            for fault in (None, *FAULTS):
+                expected = fault if fault in CORE_FAULTS else ""
+                assert launch(f"env={expected}", fault=fault).status == 0, fault
+            assert len(controls) == 12 and all(control.closed for control in controls)
         finally:
             tool.Control = real
             os.environ["PATH"] = path
+
+
+def check_faults(tool):
+    # The verdict cannot see which fault was requested.
+    assert list(inspect.signature(tool.classify).parameters) == ["scenario", "first", "second"]
+    assert sorted(tool.FAULTS) == sorted(FAULTS)
+    assert len(tool.SELF_TEST_CASES) == 9
+    assert [case[1:] for case in tool.SELF_TEST_CASES] == [
+        ("remote", None, "pass"), ("xdotool", None, "pass"),
+        *(("remote", fault, outcome) for fault, (outcome, _code) in FAULTS.items())]
+    for outcome, code in FAULTS.values():
+        assert tool.OUTCOMES[outcome] == code, outcome
+
+
+def check_drive(tool, scenario):
+    """Check which core each fault runs and what the restart is given."""
+    real = tool.prepare, tool.launch, tool.build_fault_core
+    seen, roots = [], []
+
+    def launch(launcher, root, core, content, deadlines, play, input_mode="remote", key="x",
+               fault=None):
+        roots.append(root)
+        seen.append((core, fault, (root / "saves" / tool.SAVE_NAME).exists()))
+        (root / "ra.log").write_text("")
+        return tool.Run(status=0, save=GOOD)
+
+    tool.prepare = lambda: (None, scenario, "real-core", "content")
+    tool.launch = launch
+    tool.build_fault_core = lambda launcher: "fault-core"
+    try:
+        for fault in (None, *FAULTS):
+            seen.clear()
+            with redirect_stdout(io.StringIO()):
+                tool.drive(Namespace(input="remote", fault=fault))
+            core = "fault-core" if fault in CORE_FAULTS else "real-core"
+            assert seen == [(core, fault, False), (core, fault, fault != "drop-save")], (fault, seen)
+    finally:
+        tool.prepare, tool.launch, tool.build_fault_core = real
+        for run_root in roots:
+            shutil.rmtree(run_root)
 
 
 def check_host(tool_path, root):
@@ -555,6 +625,66 @@ def check_host(tool_path, root):
         out, err = child.communicate(timeout=30)
         assert child.returncode == 2 and "--input" in err and not log.exists(), (out, err)
 
+        def options_of(call):
+            fault = call[call.index("--fault") + 1] if "--fault" in call else None
+            return call[call.index("--input") + 1], fault
+
+        for fault, (outcome, code) in FAULTS.items():
+            status, calls = finish(start(f"say:{outcome}", "--fault", fault))
+            assert status == code, (fault, status)
+            (run,) = [call for call in calls if call[0] == "run"]
+            assert options_of(run) == ("remote", fault), run
+
+        for options in (("--fault", "bogus"), ("--fault", "hang", "--self-test"),
+                        ("--fault", "hang", "--measure-pacing"),
+                        ("--self-test", "--measure-pacing")):
+            child = start("pass", *options)
+            out, err = child.communicate(timeout=30)
+            assert child.returncode == 2 and "error:" in err and not log.exists(), (options, err)
+
+        reports = ["pass expected pass got pass", "pass-xdotool expected pass got pass",
+                   "no-input expected missing-input got missing-input",
+                   "blank expected blank-frame got blank-frame",
+                   "stale expected stale-frame got stale-frame",
+                   "no-save expected missing-save got missing-save",
+                   "drop-save expected missing-save got missing-save",
+                   "hang expected hang got hang", "hang-close expected hang got hang"]
+        wrong = [line.replace("stale-frame got stale-frame", "stale-frame got pass")
+                 for line in reports]
+        for mode, code, expected, final in (
+                ("self-test", 0, reports, "self-test: ok"),
+                ("self-test-wrong", 1, wrong, "self-test: failed")):
+            child = start(mode, "--self-test")
+            out, err = child.communicate(timeout=30)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            lines = out.splitlines()
+            assert child.returncode == code and lines[-1] == final, (mode, out, err)
+            assert [line for line in lines if " expected " in line] == [
+                f"self-test: {report}" for report in expected], out
+            assert not any(line.startswith("outcome: ") for line in lines), out
+            # One build, then one container per case, each removed by its own name.
+            assert [call[0] for call in calls] == ["build"] + ["run", "rm"] * 9, calls
+            runs, removals = calls[1::2], calls[2::2]
+            names = [run[run.index("--name") + 1] for run in runs]
+            assert len(set(names)) == 9
+            assert removals == [["rm", "-f", name] for name in names], removals
+            assert [options_of(run) for run in runs] == [
+                ("remote", None), ("xdotool", None),
+                *(("remote", fault) for fault in FAULTS)], runs
+
+        # An interrupt ends the whole sequence, not only the current case.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            child = start("sleep", "--self-test")
+            end = time.monotonic() + 20
+            while not ready.exists():
+                assert time.monotonic() < end and child.poll() is None
+                time.sleep(0.02)
+            child.send_signal(signum)
+            status, calls = finish(child)
+            assert status == 2, status
+            assert [call[0] for call in calls] == ["build", "run", "rm"], calls
+            assert calls[-1] == ["rm", "-f", run_name(calls)], calls
+
         empty = base / "empty"
         empty.mkdir()
         status, calls = finish(start("pass", path=str(empty)))
@@ -575,6 +705,8 @@ def main(tool_path):
     check_pacing(tool)
     check_dockerfile(tool)
     check_launch(tool, root)
+    check_faults(tool)
+    check_drive(tool, scenario)
     check_host(tool_path, root)
     print("retroarch_check: ok")
 
