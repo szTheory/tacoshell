@@ -67,6 +67,9 @@ SAVE_NAME = "keypad-counter.srm"
 SHOT_NAME = "keypad-counter.png"
 RESEND_AFTER = 2.0
 SETTLE_WINDOW = 3.0
+PACING_FRAMES = (60, 660)
+PACING_DEADLINE = 60
+PACING_LINE = re.compile(r"pacing: [0-9]+\.[0-9] fps")
 
 
 class HarnessError(Exception):
@@ -254,7 +257,15 @@ def classify(scenario, first, second):
     return "pass"
 
 
-def frontend_config(root):
+def pacing_fps(seconds_for_60, seconds_for_660):
+    """Frame rate over the 600 frames between two launches; start-up cancels out."""
+    elapsed = seconds_for_660 - seconds_for_60
+    if elapsed <= 0:
+        raise HarnessError("the longer launch did not take longer; pacing is unmeasurable")
+    return (PACING_FRAMES[1] - PACING_FRAMES[0]) / elapsed
+
+
+def frontend_config(root, input_mode="remote", key="x"):
     """Write the RetroArch configuration of one launch and return its path."""
     settings = {
         "video_driver": "glcore",
@@ -305,6 +316,9 @@ def frontend_config(root):
         "joypad_autoconfig_dir": root / "cfg",
         "assets_directory": root / "system",
     }
+    if input_mode == "xdotool":
+        # Fallback: a real key press on the X display instead of the remote pad.
+        settings.update(input_driver="x", input_player1_a=key, network_remote_enable="false")
     path = root / "retroarch.cfg"
     path.write_text("".join(f'{key} = "{value}"\n' for key, value in settings.items()),
                     encoding="utf-8")
@@ -418,14 +432,19 @@ def group_alive(pid):
     return True
 
 
-def launch(launcher, root, core, content, deadlines, play):
+def start_frontend(root, config, core, content, log, options=()):
+    command = ["retroarch", "--verbose", "--config", str(config), *options,
+               "-L", str(core), str(content)]
+    return subprocess.Popen(command, cwd=root / "cwd", env=environment(root), stdout=log,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def launch(launcher, root, core, content, deadlines, play, input_mode="remote", key="x"):
     """Start RetroArch, let play(control, child, run) drive it, then quit it."""
     run = Run()
-    command = ["retroarch", "--verbose", "--config", str(frontend_config(root)),
-               "-L", str(core), str(content)]
+    config = frontend_config(root, input_mode, key)
     with (root / "ra.log").open("wb") as log:
-        child = subprocess.Popen(command, cwd=root / "cwd", env=environment(root), stdout=log,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+        child = start_frontend(root, config, core, content, log)
         control = Control()
         try:
             end = time.monotonic() + deadlines.ready_deadline
@@ -492,8 +511,8 @@ def report(launches):
                 print(f"ra {label}| {line}")
 
 
-def drive(args):
-    """Run inside the container: two launches, then one verdict."""
+def prepare():
+    """Check the pinned frontend and build the fixture core inside the container."""
     source = Path(__file__).resolve().parent.parent
     launcher = load_launcher(source / "tools" / "tacoshell-launch")
     scenario = load_scenario(source / "tests" / "scenarios" / "keypad-counter.json")
@@ -502,7 +521,43 @@ def drive(args):
     core, content = build_core()
     print(f"frontend: {FRONTEND_VERSION} sha256={BINARY_SHA256}")
     print(f"core: sha256={launcher.digest(core)}", flush=True)
+    return launcher, scenario, core, content
 
+
+def measure_pacing():
+    """Time a short and a long launch. Return None, or the outcome that stopped it.
+
+    Audio goes to the null driver: nothing about sound is checked, only how fast
+    frames go by.
+    """
+    launcher, _scenario, core, content = prepare()
+    times = []
+    for frames in PACING_FRAMES:
+        root = make_root()
+        config = frontend_config(root)
+        with (root / "ra.log").open("wb") as log:
+            began = time.monotonic()
+            child = start_frontend(root, config, core, content, log,
+                                   [f"--max-frames={frames}"])
+            try:
+                child.wait(timeout=PACING_DEADLINE)
+                times.append(time.monotonic() - began)
+                failure = "crash" if child.returncode != 0 or group_alive(child.pid) else None
+            except subprocess.TimeoutExpired:
+                failure = "hang"
+            finally:
+                if child.poll() is None or group_alive(child.pid):
+                    launcher.stop_group(child)
+        if failure:
+            report([(f"{frames} frames", root, Run(failure == "hang", child.returncode))])
+            return failure
+    print(f"pacing: {pacing_fps(*times):.1f} fps")
+    return None
+
+
+def drive(args):
+    """Run inside the container: two launches, then one verdict."""
+    launcher, scenario, core, content = prepare()
     rows = scenario["rows"]
 
     def capture(control, child, run, root, name):
@@ -510,9 +565,14 @@ def drive(args):
                                          args.capture_deadline)
 
     def press_once(control):
-        control.pad(1, scenario["button_id"])
-        time.sleep(0.1)
-        control.pad(0, scenario["button_id"])
+        if args.input == "xdotool":
+            key = scenario["key"]
+            subprocess.run(["xdotool", "keydown", key, "sleep", "0.2", "keyup", key],
+                           check=True, timeout=10)
+        else:
+            control.pad(1, scenario["button_id"])
+            time.sleep(0.1)
+            control.pad(0, scenario["button_id"])
 
     def before_and_after(control, child, run):
         capture(control, child, run, first_root, "before")
@@ -523,14 +583,15 @@ def drive(args):
         capture(control, child, run, second_root, "restored")
 
     first_root = make_root()
-    first = launch(launcher, first_root, core, content, args, before_and_after)
+    keyboard = (args.input, scenario["key"])
+    first = launch(launcher, first_root, core, content, args, before_and_after, *keyboard)
     second_root, second = None, None
     # A restart proves nothing after a hang, a crash or without a save to restore.
     if (not first.timed_out and first.status == 0 and not first.leftover
             and usable_save(scenario, first.save)):
         second_root = make_root()
         (second_root / "saves" / SAVE_NAME).write_bytes(first.save)
-        second = launch(launcher, second_root, core, content, args, restored)
+        second = launch(launcher, second_root, core, content, args, restored, *keyboard)
 
     for line in (first_root / "ra.log").read_text(errors="replace").splitlines():
         if "llvmpipe" in line:
@@ -545,11 +606,13 @@ def drive(args):
 
 def in_container(args):
     try:
-        name = drive(args)
+        name = measure_pacing() if args.measure_pacing else drive(args)
     except Exception as error:
         print(f"retroarch-check: {error}", file=sys.stderr)
         name = "harness-error"
     sys.stderr.flush()
+    if name is None:  # a measurement has no verdict
+        return 0
     print(f"outcome: {name}", flush=True)
     return OUTCOMES[name]
 
@@ -585,13 +648,18 @@ def docker_run_command(root, name, image, inner, uid, gid):
 def inner_command(args):
     command = ["xvfb-run", "-a", "-s", "-screen 0 640x480x24 -nolisten tcp",
                "python3", "-I", "-B", "/src/tools/retroarch-check", "--in-container"]
-    for option in ("ready_deadline", "capture_deadline", "quit_deadline"):
+    for option in ("ready_deadline", "capture_deadline", "quit_deadline", "input"):
         command += ["--" + option.replace("_", "-"), str(getattr(args, option))]
+    if args.measure_pacing:
+        command.append("--measure-pacing")
     return command
 
 
 def run_container(args, name, image, command):
-    """Run the prepared container and turn its output into an outcome name."""
+    """Run the prepared container and turn its output into an outcome name.
+
+    Return None for a completed pacing measurement, which has no verdict.
+    """
     try:
         done = subprocess.run(command, stdout=subprocess.PIPE, timeout=args.container_deadline)
     except subprocess.TimeoutExpired as expired:
@@ -602,12 +670,20 @@ def run_container(args, name, image, command):
                 print(line)
         print(f"retroarch-check: no result within {args.container_deadline:g} s", file=sys.stderr)
         return "hang"
-    outcome = None
+    outcome, measured = None, False
     for line in done.stdout.decode("utf-8", "replace").splitlines():
         if line.startswith("outcome: "):
             outcome = line[len("outcome: "):]
         else:
+            measured = measured or PACING_LINE.fullmatch(line) is not None
             print(line)
+    if args.measure_pacing:
+        if outcome is None and measured and done.returncode == 0:
+            return None
+        if outcome not in ("hang", "crash"):
+            print(f"retroarch-check: no pacing result (container exit {done.returncode})",
+                  file=sys.stderr)
+            return "harness-error"
     # A pass needs both the line and a clean container exit. For anything else the
     # line decides, because xvfb-run cleanup can change the exit status.
     if outcome not in OUTCOMES or (outcome == "pass" and done.returncode != 0):
@@ -655,6 +731,8 @@ def host(args):
             signal.signal(signum, signal.SIG_IGN)
         if started:
             subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    if outcome is None:
+        return 0
     print(f"outcome: {outcome}", flush=True)
     return OUTCOMES[outcome]
 
@@ -673,6 +751,11 @@ def main(argv=None):
     parser.add_argument("--capture-deadline", type=seconds, default=10.0)
     parser.add_argument("--quit-deadline", type=seconds, default=10.0)
     parser.add_argument("--container-deadline", type=seconds, default=120.0)
+    parser.add_argument("--input", choices=("remote", "xdotool"), default="remote",
+                        help="how the button is pressed (default: remote pad)")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--measure-pacing", action="store_true",
+                       help="report the frame rate instead of checking the fixture")
     args = parser.parse_args(argv)
     return in_container(args) if args.in_container else host(args)
 
