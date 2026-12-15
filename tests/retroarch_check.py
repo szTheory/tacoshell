@@ -840,7 +840,7 @@ def check_host(tool_path, root):
         assert status == 0 and [call[0] for call in calls] == ["build", "run", "rm"], calls
         assert calls[0][-1] == "-" and calls[2] == ["rm", "-f", run_name(calls)]
 
-        status, calls = finish(start("sleep", "--container-deadline", "1"))
+        status, calls = finish(start("sleep", "--container-deadline", "5"))
         assert status == 10, status
         name = run_name(calls)
         assert calls[2:] == [["kill", name], ["rm", "-f", name]], calls

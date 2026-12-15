@@ -271,6 +271,8 @@ def classify(scenario, first, second):
     if (first.save != save or row(first, "before") != rows["before"]
             or row(first, "after") != rows["after"]):
         return "mismatch"
+    # The row is the evidence of the restore. Run B starts with a copy of the save,
+    # so comparing its save only catches a rewrite.
     if second is None or second.save != save or row(second, "restored") != rows["restored"]:
         return "missing-save"
     return "pass"
