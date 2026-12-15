@@ -465,11 +465,19 @@ def check_launch(tool, root):
         def __init__(self):
             controls.append(self)
             self.closed = False
+            self.queued = []
 
         def version(self, timeout):
+            if self.queued:
+                return self.queued.pop()
             time.sleep(0.3)  # long enough for the stand-in to install its handler
             assert time.monotonic() < state.get("guard", float("inf")), "no ready deadline"
-            return None if state["deaf"] else state["reply"]
+            if state["deaf"] or state["reply"] is None:
+                return None
+            # A resent request is answered late: that reply stays on this socket,
+            # so only a new one can tell that the frontend has since left.
+            self.queued = [state["reply"]]
+            return state["reply"]
 
         def quit(self):
             state["quit"].touch()
