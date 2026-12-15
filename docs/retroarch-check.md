@@ -142,8 +142,9 @@ sends a real key press on the virtual X display instead, with the remote pad
 disabled.
 
 `--measure-pacing` times a launch of 60 frames and one of 660 frames and prints
-the frame rate over the difference. It reports a number and asserts nothing
-about it. Audio goes to the null driver.
+the frame rate over the difference, with the frontend configured for the
+chosen `--input`. It reports a number and asserts nothing about it. No button
+is pressed. Audio goes to the null driver.
 
 `--self-test`, `--measure-pacing` and `--fault` exclude each other.
 

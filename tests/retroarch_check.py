@@ -638,6 +638,18 @@ def check_in_container(tool):
         tool.drive, tool.measure_pacing = real
 
 
+def check_pacing_forwarded(tool):
+    real = tool.measure_pacing
+    asked = []
+    tool.measure_pacing = lambda input_mode: asked.append(input_mode)
+    try:
+        for input_mode in ("remote", "xdotool"):
+            assert tool.in_container(Namespace(measure_pacing=True, input=input_mode)) == 0
+        assert asked == ["remote", "xdotool"], asked
+    finally:
+        tool.measure_pacing = real
+
+
 def check_prepare(tool):
     """The frontend binary is checked before anything is built from or run on it."""
     real = tool.load_launcher, tool.build_core
@@ -671,8 +683,11 @@ def check_measure_pacing(tool, scenario, root):
         roots.append(real[2]())
         return roots[-1]
 
-    def measure(script):
+    configs = []
+
+    def measure(script, input_mode="remote"):
         def start(run_root, config, core, content, log, options=(), fault=None):
+            configs.append(config.read_text(encoding="utf-8"))
             frames = int(options[0].removeprefix("--max-frames="))
             return subprocess.Popen([sys.executable, "-c", script, str(frames)], stdout=log,
                                     start_new_session=True)
@@ -680,13 +695,21 @@ def check_measure_pacing(tool, scenario, root):
         tool.start_frontend = start
         out = io.StringIO()
         with redirect_stdout(out):
-            name = tool.measure_pacing()
+            name = tool.measure_pacing(input_mode)
         return name, out.getvalue()
 
     tool.prepare = lambda: (launcher, scenario, "core", "content")
     tool.make_root = make_root
     paced = "import sys, time; time.sleep(int(sys.argv[1]) / 1000)"
     try:
+        # The rate is measured in the input mode that was asked for.
+        for input_mode, driver in (("remote", False), ("xdotool", True)):
+            configs.clear()
+            assert measure(paced, input_mode)[0] is None
+            assert len(configs) == 2
+            for config in configs:
+                assert ('input_driver = "x"\n' in config) == driver, input_mode
+                assert (f'input_player1_a = "{scenario["key"]}"\n' in config) == driver
         name, out = measure(paced)
         assert name is None and re.fullmatch(r"pacing: [0-9]+\.[0-9] fps\n", out), (name, out)
         name, out = measure(paced + "; sys.exit(3)")
@@ -976,6 +999,7 @@ def main(tool_path):
     check_launch(tool, root)
     check_capture(tool, scenario)
     check_in_container(tool)
+    check_pacing_forwarded(tool)
     check_prepare(tool)
     check_measure_pacing(tool, scenario, root)
     check_faults(tool)

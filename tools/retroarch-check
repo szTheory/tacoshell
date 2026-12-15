@@ -584,17 +584,17 @@ def prepare():
     return launcher, scenario, core, content
 
 
-def measure_pacing():
+def measure_pacing(input_mode):
     """Time a short and a long launch. Return None, or the outcome that stopped it.
 
     Audio goes to the null driver: nothing about sound is checked, only how fast
     frames go by.
     """
-    launcher, _scenario, core, content = prepare()
+    launcher, scenario, core, content = prepare()
     times = []
     for frames in PACING_FRAMES:
         root = make_root()
-        config = frontend_config(root)
+        config = frontend_config(root, input_mode, scenario["key"])
         with (root / "ra.log").open("wb") as log:
             began = time.monotonic()
             child = start_frontend(root, config, core, content, log,
@@ -671,7 +671,7 @@ def drive(args):
 
 def in_container(args):
     try:
-        name = measure_pacing() if args.measure_pacing else drive(args)
+        name = measure_pacing(args.input) if args.measure_pacing else drive(args)
     except Exception as error:
         print(f"retroarch-check: {error}", file=sys.stderr)
         name = "harness-error"
