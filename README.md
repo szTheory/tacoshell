@@ -31,6 +31,18 @@ provides the interface. Load `tests/fixtures/keypad-counter.taco` with
 the resulting `tacoshell_libretro` core. The frontend persists fixture
 progress using libretro save RAM.
 
+## RetroArch fixture check
+
+With Docker and Python 3, check the fixture's input, picture and restored save
+in a pinned RetroArch.
+
+```sh
+tools/retroarch-check
+```
+
+See [the fixture check](docs/retroarch-check.md) for what a pass proves, the
+outcomes and the pins.
+
 ## Linux mounted launcher
 
 The installed `tacoshell-launch` requires Python 3.9 or newer. It implements
