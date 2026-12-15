@@ -1,0 +1,461 @@
+"""Check the retroarch-check verdict, readers, commands and host deadline without Docker."""
+
+from contextlib import contextmanager
+import hashlib
+import importlib.machinery
+import importlib.util
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+import zlib
+
+sys.dont_write_bytecode = True
+
+OUTCOMES = {"pass": 0, "harness-error": 2, "hang": 10, "crash": 11, "missing-save": 12,
+            "missing-input": 13, "blank-frame": 14, "stale-frame": 15, "mismatch": 16}
+GOOD = b"TSF\x01" + struct.pack("<I", 1)
+EMPTY = b"TSF\x01" + struct.pack("<I", 0)
+MARKER = bytes.fromhex("e8ac32")
+BACKGROUND = bytes.fromhex("152333")
+
+STANDIN = """
+import json, os, sys, time
+args = sys.argv[1:]
+with open(os.environ["STANDIN_LOG"], "a") as log:
+    log.write(json.dumps(args) + "\\n")
+mode = os.environ.get("STANDIN_MODE", "pass")
+
+def hold():
+    open(os.environ["STANDIN_READY"], "w").close()
+    time.sleep(60)
+
+if args[0] == "build":
+    sys.stdin.buffer.read()
+    if mode == "build-fail":
+        sys.exit(1)
+    if mode == "build-sleep":
+        hold()
+elif args[0] == "run":
+    if mode == "silent":
+        sys.exit(0)
+    if mode.startswith("say:"):
+        print("outcome: " + mode[4:])
+        sys.exit(1)
+    print("outcome: pass", flush=True)
+    if mode == "sleep":
+        hold()
+    if mode == "pass-exit1":
+        sys.exit(1)
+"""
+
+
+def load(path):
+    loader = importlib.machinery.SourceFileLoader("retroarch_check_tool", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+def raises(error, call, *args):
+    try:
+        call(*args)
+    except error:
+        return True
+    return False
+
+
+def paeth(left, up, corner):
+    estimate = left + up - corner
+    to_left, to_up, to_corner = (abs(estimate - value) for value in (left, up, corner))
+    if to_left <= to_up and to_left <= to_corner:
+        return left
+    return up if to_up <= to_corner else corner
+
+
+def png(width, rows, filters, color=2):
+    """Build a PNG independently of the reader under test."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+
+    raw, above = bytearray(), bytes(len(rows[0]))
+    for row, kind in zip(rows, filters):
+        raw.append(kind)
+        for i, value in enumerate(row):
+            left = row[i - 3] if i >= 3 else 0
+            corner = above[i - 3] if i >= 3 else 0
+            predicted = (0, left, above[i], (left + above[i]) // 2,
+                         paeth(left, above[i], corner))[kind]
+            raw.append((value - predicted) & 0xFF)
+        above = row
+    header = struct.pack(">IIBBBBB", width, len(rows), 8, color, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(bytes(raw))) + chunk(b"IEND", b""))
+
+
+def frame(row, width=176, height=208):
+    return width, height, b"".join((MARKER if y == row else BACKGROUND) * width
+                                   for y in range(height))
+
+
+BLANK = (176, 208, bytes(176 * 208 * 3))
+
+
+def check_png(tool):
+    rows = [bytes((x * 37 + y * 101 + x * y * 53) % 256 for x in range(9)) for y in range(3)]
+    expected = (3, 3, b"".join(rows))
+    for kind in range(5):
+        assert tool.read_png(png(3, rows, [kind] * 3)) == expected, f"filter {kind}"
+    for filters in itertools.product(range(5), repeat=3):
+        assert tool.read_png(png(3, rows, filters)) == expected, filters
+    whole = png(3, rows, [0] * 3)
+    for end in (0, 4, 8, 20, len(whole) - 12):
+        assert raises(tool.Incomplete, tool.read_png, whole[:end]), end
+    assert raises(ValueError, tool.read_png, png(3, rows, [0] * 3, color=0))
+    assert raises(ValueError, tool.read_png, b"GIF89a, not a picture")
+
+
+def check_frames(tool, scenario):
+    for row in (0, 1, 207):
+        assert tool.marker_row(frame(row), scenario) == row
+        assert not tool.is_blank(frame(row))
+    width, height, pixels = frame(1)
+    for offset in (0, 176 * 3, len(pixels) - 3):
+        wrong = pixels[:offset] + b"\x01\x02\x03" + pixels[offset + 3:]
+        assert tool.marker_row((width, height, wrong), scenario) is None, offset
+    assert tool.marker_row(frame(1, height=207), scenario) is None
+    for colour in (bytes(3), MARKER, BACKGROUND):
+        assert tool.is_blank((176, 208, colour * (176 * 208)))
+    assert tool.marker_row(BLANK, scenario) is None
+
+
+def check_classify(tool, scenario):
+    def first(**changes):
+        values = {"status": 0, "save": GOOD, "frames": {"before": frame(0), "after": frame(1)}}
+        values.update(changes)
+        return tool.Run(**values)
+
+    def second(**changes):
+        values = {"status": 0, "save": GOOD, "frames": {"restored": frame(1)}}
+        values.update(changes)
+        return tool.Run(**values)
+
+    def shown(before=0, after=1):
+        return {name: value if isinstance(value, tuple) else frame(value)
+                for name, value in (("before", before), ("after", after))}
+
+    one_pixel = frame(1)
+    one_pixel = (176, 208, b"\x00\x00\x00" + one_pixel[2][3:])
+    table = [
+        ("pass", first(), second()),
+        # A deadline outranks every witness, including exit 0 after SIGTERM.
+        ("hang", first(timed_out=True), second()),
+        ("hang", first(), second(timed_out=True)),
+        ("hang", first(timed_out=True, status=-9, save=None, frames={}), None),
+        ("crash", first(status=-11), second()),
+        ("crash", first(), second(status=1)),
+        ("crash", first(leftover=True), second()),
+        ("crash", first(status=-11, save=None, frames={"before": BLANK}), None),
+        ("missing-save", first(save=None), None),
+        ("missing-save", first(save=GOOD[:7]), second()),
+        ("missing-save", first(save=GOOD + b"\x00"), second()),
+        ("missing-save", first(save=b"XSF\x01" + GOOD[4:]), second()),
+        ("missing-save", first(save=None, frames=shown(before=BLANK)), None),
+        ("blank-frame", first(frames=shown(before=BLANK)), second()),
+        ("blank-frame", first(frames=shown(after=BLANK)), second()),
+        ("blank-frame", first(), second(frames={"restored": BLANK})),
+        ("blank-frame", first(save=EMPTY, frames=shown(after=BLANK)), second()),
+        ("missing-input", first(save=EMPTY, frames=shown(after=0)),
+         second(save=EMPTY, frames={"restored": frame(0)})),
+        ("stale-frame", first(frames=shown(after=0)), second()),
+        ("mismatch", first(frames=shown(before=1)), second()),
+        ("mismatch", first(frames=shown(after=2)), second()),
+        ("mismatch", first(frames=shown(after=one_pixel)), second()),
+        ("mismatch", first(frames={"before": frame(0)}), second()),
+        ("mismatch", first(save=b"TSF\x01" + struct.pack("<I", 2)), second()),
+        ("missing-save", first(), None),
+        ("missing-save", first(), second(frames={"restored": frame(0)})),
+        ("missing-save", first(), second(save=EMPTY)),
+        ("missing-save", first(), second(save=None)),
+        ("missing-save", first(), second(frames={})),
+    ]
+    for index, (expected, a, b) in enumerate(table):
+        assert tool.classify(scenario, a, b) == expected, (index, expected,
+                                                           tool.classify(scenario, a, b))
+    assert tool.OUTCOMES == OUTCOMES
+
+    frames = {"row0": frame(0), "row1": frame(1), "blank": BLANK, "absent": None}
+    two = b"TSF\x01" + struct.pack("<I", 2)
+    passed = []
+    for combination in itertools.product(
+            (None, "A", "B"), ((0, 0), (-11, 0), (0, 1)), (None, "A", "B"),
+            (GOOD, EMPTY, two, None, GOOD[:4]), frames, frames, frames, (GOOD, EMPTY, None)):
+        timed_out, status, leftover, save, before, after, restored, save_b = combination
+
+        def present(**named):
+            return {name: frames[key] for name, key in named.items() if key != "absent"}
+
+        a = tool.Run(timed_out == "A", status[0], leftover == "A", save,
+                     present(before=before, after=after))
+        b = tool.Run(timed_out == "B", status[1], leftover == "B", save_b,
+                     present(restored=restored))
+        outcome = tool.classify(scenario, a, b)
+        assert outcome in OUTCOMES, outcome
+        if outcome == "pass":
+            passed.append(combination)
+    assert passed == [(None, (0, 0), None, GOOD, "row0", "row1", "row1", GOOD)], passed
+
+
+def check_scenario(tool, path):
+    scenario = tool.load_scenario(path)
+    assert bytes.fromhex(scenario["save_hex"]) == GOOD
+    assert bytes.fromhex(scenario["empty_save_hex"]) == EMPTY
+
+    def changed(**values):
+        return json.dumps({**scenario, **values})
+
+    missing = {key: value for key, value in scenario.items() if key != "button_id"}
+    bad = ["{", "[]", json.dumps(missing), changed(extra=1), changed(width="176"),
+           changed(button_id=True), changed(rows={**scenario["rows"], "after": 208}),
+           changed(rows={**scenario["rows"], "before": -1}), changed(rows={"before": 0}),
+           changed(save_hex="zz53460101000000"), changed(save_hex="54534601"),
+           changed(empty_save_hex="5453460100000000".replace("0", "G")),
+           changed(marker_color="E8AC32"), changed(key="--help")]
+    with TemporaryDirectory() as root:
+        target = Path(root) / "scenario.json"
+        for text in bad:
+            target.write_text(text, encoding="utf-8")
+            assert raises(tool.HarnessError, tool.load_scenario, target), text
+        assert raises(tool.HarnessError, tool.load_scenario, Path(root) / "absent.json")
+    return scenario
+
+
+@contextmanager
+def udp_server():
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(0.3)
+    try:
+        yield server, server.getsockname()[1]
+    finally:
+        server.close()
+
+
+def received(server):
+    datagrams = []
+    while True:
+        try:
+            datagrams.append(server.recv(2048))
+        except socket.timeout:
+            return datagrams
+
+
+def check_control(tool):
+    with udp_server() as (command, command_port), udp_server() as (remote, remote_port):
+        earlier = tool.Control(command_port, remote_port)
+        assert earlier.version(0.05) is None
+        request, address = command.recvfrom(2048)
+        assert request == b"VERSION"
+        command.sendto(b"1.22.2\n", address)  # arrives after the caller gave up
+        later = tool.Control(command_port, remote_port)
+        assert later.version(0.2) is None, "a queued reply reached a new instance"
+        # Mutation check: the reply is queued, so a reused socket would accept it.
+        assert earlier.version(0.2) == "1.22.2"
+        received(command)
+
+        later.version(0.05)
+        later.screenshot()
+        later.quit()
+        assert received(command) == [b"VERSION", b"SCREENSHOT", b"QUIT"]
+        assert received(remote) == []
+
+        later.pad(1, 8)
+        later.pad(0, 8)
+        assert [datagram.hex() for datagram in received(remote)] == [
+            "0000000001000000000000000800000001000000",
+            "0000000001000000000000000800000000000000"]
+        assert received(command) == []
+        earlier.close()
+        later.close()
+
+
+def check_docker_command(tool, root):
+    names = tool.container_name(), tool.container_name()
+    assert names[0] != names[1] and all(name.startswith("tacoshell-ra-") for name in names)
+    command = tool.docker_run_command(root, names[0], "image", ["inner", "arg"], 501, 20)
+    for option, value in (("--network", "none"), ("--cap-drop", "ALL"), ("--pull", "never"),
+                          ("--security-opt", "no-new-privileges"), ("--ulimit", "core=0"),
+                          ("--user", "501:20"), ("--name", names[0])):
+        assert command[command.index(option) + 1] == value, option
+    assert "--read-only" in command and command[-3:] == ["image", "inner", "arg"]
+    assert not any(flag in command for flag in ("-v", "--volume", "--privileged"))
+
+    allowed = ["CMakeLists.txt", "include", "src", "tests/fixtures", "tests/scenarios",
+               "tools/retroarch-check", "tools/tacoshell-launch"]
+    mounts = [command[i + 1] for i, value in enumerate(command) if value == "--mount"]
+    assert mounts == [f"type=bind,source={root / path},target=/src/{path},readonly"
+                      for path in allowed]
+    assert not any(f"source={root}," in mount for mount in mounts)
+
+    with TemporaryDirectory() as temporary:
+        base = Path(temporary).resolve()
+
+        def tree(name):
+            copy = base / name
+            for path in allowed:
+                target = copy / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if "." in path or path.startswith("tools/"):
+                    target.touch()
+                else:
+                    target.mkdir()
+            return copy
+
+        def refused(copy):
+            return raises(tool.HarnessError, tool.docker_run_command, copy, "n", "i", [], 1, 1)
+
+        assert not refused(tree("good"))
+        assert refused(tree("comma,checkout"))
+        missing = tree("missing")
+        (missing / "src").rmdir()
+        assert refused(missing)
+        for name, linked in (("linked", "src"), ("linked-parent", "tests")):
+            copy = tree(name)
+            os.rename(copy / linked, base / f"{name}-outside")
+            os.symlink(base / f"{name}-outside", copy / linked)
+            assert refused(copy), linked
+
+
+def check_config(tool):
+    with TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        lines = tool.frontend_config(root).read_text(encoding="utf-8").splitlines()
+        settings = dict(re.fullmatch(r'(\w+) = "(.*)"', line).groups() for line in lines)
+        expected = {
+            "video_driver": "glcore", "video_gpu_screenshot": "true",
+            "vrr_runloop_enable": "true", "auto_screenshot_filename": "false",
+            "sort_savefiles_enable": "false", "sort_savefiles_by_content_enable": "false",
+            "audio_driver": "null", "config_save_on_exit": "false"}
+        assert {key: settings[key] for key in expected} == expected
+        paths = {key: value for key, value in settings.items()
+                 if key.endswith(("_directory", "_dir", "_path"))}
+        assert len(paths) == 15, sorted(paths)
+        for key, value in paths.items():
+            assert Path(value).is_relative_to(root), key
+
+
+def check_dockerfile(tool):
+    text = tool.DOCKERFILE
+    for pin in ("ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd",
+                "20261214T000000Z",
+                "c711566739179484e8b078c484fdc021d4ecbcd3fbe1bfd86637e13acfeadb4d",
+                "bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb"):
+        assert pin in text, pin
+    assert "sha256sum -c" in text
+    assert -1 < text.find("mkdir -p /opt/libretro") < text.find("\nADD --checksum=")
+
+
+def check_host(tool_path, root):
+    """Drive the host side against a stand-in docker."""
+    with TemporaryDirectory() as temporary:
+        base = Path(temporary)
+        standin = base / "docker"
+        standin.write_text(f"#!{sys.executable}\n{STANDIN}")
+        standin.chmod(0o700)
+        log, ready = base / "log", base / "ready"
+        env = {**os.environ, "PATH": f"{base}{os.pathsep}{os.environ['PATH']}",
+               "STANDIN_LOG": str(log), "STANDIN_READY": str(ready)}
+
+        def start(mode, *options, path=None):
+            for stale in (log, ready):
+                if stale.exists():
+                    stale.unlink()
+            changed = {**env, "STANDIN_MODE": mode}
+            if path is not None:
+                changed["PATH"] = path
+            return subprocess.Popen([sys.executable, str(tool_path), *options], env=changed,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def finish(child):
+            try:
+                out, err = child.communicate(timeout=30)
+            finally:
+                child.kill()
+            calls = [json.loads(line) for line in log.read_text().splitlines()] \
+                if log.exists() else []
+            verdicts = [line for line in out.splitlines() if line.startswith("outcome: ")]
+            assert len(verdicts) == 1 and out.splitlines()[-1] == verdicts[0], (out, err)
+            assert OUTCOMES[verdicts[0][len("outcome: "):]] == child.returncode, (out, err)
+            return child.returncode, calls
+
+        def run_name(calls):
+            (run,) = [call for call in calls if call[0] == "run"]
+            return run[run.index("--name") + 1]
+
+        # Positive control: the stand-in path can pass.
+        status, calls = finish(start("pass"))
+        assert status == 0 and [call[0] for call in calls] == ["build", "run", "rm"], calls
+        assert calls[0][-1] == "-" and calls[2] == ["rm", "-f", run_name(calls)]
+
+        status, calls = finish(start("sleep", "--container-deadline", "1"))
+        assert status == 10, status
+        name = run_name(calls)
+        assert calls[2:] == [["kill", name], ["rm", "-f", name]], calls
+
+        for mode in ("pass-exit1", "silent", "say:nonsense"):
+            assert finish(start(mode))[0] == 2, mode
+        # For a non-pass the printed line decides over the container exit status.
+        assert finish(start("say:stale-frame"))[0] == 15
+
+        status, calls = finish(start("build-fail"))
+        assert status == 2 and [call[0] for call in calls] == ["build"], calls
+
+        for mode in ("sleep", "build-sleep"):
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                child = start(mode)
+                end = time.monotonic() + 20
+                while not ready.exists():
+                    assert time.monotonic() < end and child.poll() is None, mode
+                    time.sleep(0.02)
+                child.send_signal(signum)
+                status, calls = finish(child)
+                assert status == 2, (mode, signum, status)
+                if mode == "sleep":
+                    assert calls[-1] == ["rm", "-f", run_name(calls)], calls
+                else:
+                    assert [call[0] for call in calls] == ["build"], calls
+
+        empty = base / "empty"
+        empty.mkdir()
+        status, calls = finish(start("pass", path=str(empty)))
+        assert status == 2 and calls == [], "a missing docker is a harness error"
+
+
+def main(tool_path):
+    tool_path = Path(tool_path).resolve()
+    root = tool_path.parent.parent
+    tool = load(tool_path)
+    scenario = check_scenario(tool, root / "tests" / "scenarios" / "keypad-counter.json")
+    check_classify(tool, scenario)
+    check_png(tool)
+    check_frames(tool, scenario)
+    check_control(tool)
+    check_docker_command(tool, root)
+    check_config(tool)
+    check_dockerfile(tool)
+    check_host(tool_path, root)
+    print("retroarch_check: ok")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
