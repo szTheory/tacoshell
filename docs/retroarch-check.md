@@ -131,6 +131,10 @@ input mode and the seven faults. It prints
 with exit 2. The case list sets the input mode, so `--input` has no effect
 here.
 
+The two hang cases pass only when the check inside the container notices the
+hang. A container that overruns `--container-deadline` is reported as
+`got host-deadline`, which fails the self-test.
+
 ## Input mode and pacing
 
 The press is sent through the RetroArch network remote pad. `--input xdotool`

@@ -710,7 +710,9 @@ def inner_command(args):
 def run_container(args, name, image, command):
     """Run the prepared container and turn its output into an outcome name.
 
-    Return None for a completed pacing measurement, which has no verdict.
+    Return None for a completed pacing measurement, which has no verdict. In the
+    self-test a container that overran is "host-deadline", which no case expects,
+    so only a detection made inside the container counts as a hang.
     """
     try:
         done = subprocess.run(command, stdout=subprocess.PIPE, timeout=args.container_deadline)
@@ -721,7 +723,7 @@ def run_container(args, name, image, command):
             if not line.startswith("outcome: "):
                 print(line)
         print(f"retroarch-check: no result within {args.container_deadline:g} s", file=sys.stderr)
-        return "hang"
+        return "host-deadline" if args.self_test else "hang"
     outcome, measured = None, False
     for line in done.stdout.decode("utf-8", "replace").splitlines():
         if line.startswith("outcome: "):

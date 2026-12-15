@@ -66,6 +66,8 @@ elif args[0] == "run":
         sys.exit(0)
     if mode.startswith("self-test"):
         fault = args[args.index("--fault") + 1] if "--fault" in args else None
+        if mode == "self-test-stall" and fault in ("hang", "hang-close"):
+            time.sleep(60)  # the driver never notices; only the host deadline ends it
         name = {"no-input": "missing-input", "blank": "blank-frame", "stale": "stale-frame",
                 "no-save": "missing-save", "drop-save": "missing-save", "hang": "hang",
                 "hang-close": "hang"}.get(fault, "pass")
@@ -492,6 +494,28 @@ def check_launch(tool, root):
             os.environ["PATH"] = path
 
 
+class Child:
+    """A frontend process that stays alive, and fails a wait that never ends."""
+
+    def __init__(self, status=None):
+        self.status = status
+        self.guard = time.monotonic() + 10
+
+    def poll(self):
+        assert time.monotonic() < self.guard, "the wait has no deadline"
+        return self.status
+
+
+def check_capture_deadline(tool):
+    class Silent:
+        def screenshot(self):
+            pass
+
+    with TemporaryDirectory() as temporary:
+        shots = Path(temporary)
+        assert raises(tool.Deadline, tool.screenshot, Silent(), Child(), shots, 0.3)
+
+
 def check_faults(tool):
     # The verdict cannot see which fault was requested.
     assert list(inspect.signature(tool.classify).parameters) == ["scenario", "first", "second"]
@@ -680,6 +704,17 @@ def check_host(tool_path, root):
                 ("remote", None), ("xdotool", None),
                 *(("remote", fault) for fault in FAULTS)], runs
 
+        # A hang case is met only by the in-container detection. The host
+        # deadline ending the same case fails the self-test.
+        child = start("self-test-stall", "--self-test", "--container-deadline", "5")
+        out, err = child.communicate(timeout=60)
+        lines = out.splitlines()
+        assert child.returncode == 1 and lines[-1] == "self-test: failed", (out, err)
+        assert [line for line in lines if " expected " in line] == [
+            f"self-test: {line}" for line in reports[:-2]] + [
+            "self-test: hang expected hang got host-deadline",
+            "self-test: hang-close expected hang got host-deadline"], out
+
         # An interrupt ends the whole sequence, not only the current case.
         for signum in (signal.SIGINT, signal.SIGTERM):
             child = start("sleep", "--self-test")
@@ -713,6 +748,7 @@ def main(tool_path):
     check_pacing(tool)
     check_dockerfile(tool)
     check_launch(tool, root)
+    check_capture_deadline(tool)
     check_faults(tool)
     check_drive(tool, scenario)
     check_fault_core(root / "tests" / "retroarch_fault_core.c")
