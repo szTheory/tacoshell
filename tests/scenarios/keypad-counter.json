@@ -1,0 +1,15 @@
+{
+  "width": 176,
+  "height": 208,
+  "marker_color": "e8ac32",
+  "background_color": "152333",
+  "button_id": 8,
+  "key": "x",
+  "rows": {
+    "before": 0,
+    "after": 1,
+    "restored": 1
+  },
+  "save_hex": "5453460101000000",
+  "empty_save_hex": "5453460100000000"
+}

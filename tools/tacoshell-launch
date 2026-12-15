@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Run the RH-29 mounted launch candidate in a transactional local profile."""
+
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import uuid
+
+
+STATE_DIRS = ("data", "config", "state")
+GENERATION = re.compile(r"run-[a-f0-9]{32}")
+PROFILE_MARKER = ".tacoshell-profile"
+
+
+class LaunchError(Exception):
+    pass
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def check_identity(path, expected, label):
+    if not path.is_file() or digest(path) != expected.lower():
+        raise LaunchError(f"{label} does not match its SHA-256")
+
+
+def validate_tree(root):
+    if root.is_symlink() or not root.is_dir():
+        raise LaunchError("profile state must be a real directory")
+    for directory, dirs, files in os.walk(root):
+        for name in dirs:
+            if (Path(directory) / name).is_symlink():
+                raise LaunchError("profile state contains a linked directory")
+        for name in files:
+            if not stat.S_ISREG((Path(directory) / name).lstat().st_mode):
+                raise LaunchError("profile state contains a special file")
+
+
+def initialize(work, previous):
+    for name in STATE_DIRS:
+        source = previous / name if previous else None
+        if source is not None and (source.exists() or source.is_symlink()):
+            validate_tree(source)
+            shutil.copytree(source, work / name)
+        else:
+            (work / name).mkdir()
+    (work / "cache").mkdir()
+
+
+def read_current(profile):
+    try:
+        entry = (profile / "current").read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+    if not GENERATION.fullmatch(entry):
+        raise LaunchError("invalid committed profile pointer")
+    previous = profile / entry
+    validate_tree(previous)
+    return previous
+
+
+def open_profile(profile):
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = profile / PROFILE_MARKER
+    if marker.exists():
+        if marker.is_symlink() or not marker.is_file():
+            raise LaunchError("invalid TacoShell profile marker")
+        return
+    if any(profile.iterdir()):
+        raise LaunchError("writable profile must be an empty or initialized TacoShell directory")
+    marker.touch(exist_ok=True)
+
+
+def stop_group(child):
+    try:
+        os.killpg(child.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    child.wait()
+
+
+def run_child(command, work, lock_fd):
+    interrupted = None
+
+    def notice(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+
+    handled = (signal.SIGINT, signal.SIGTERM)
+    handlers = {signum: signal.signal(signum, notice) for signum in handled}
+    env = os.environ.copy()
+    for name in (*STATE_DIRS, "cache"):
+        env[f"XDG_{name.upper()}_HOME"] = str(work / name)
+
+    try:
+        if interrupted:
+            raise LaunchError(f"launch interrupted by signal {interrupted}")
+        with subprocess.Popen(command, cwd=work, env=env, start_new_session=True,
+                              pass_fds=(lock_fd,)) as child:
+            while interrupted is None:
+                try:
+                    status = child.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if interrupted is not None:
+                stop_group(child)
+                raise LaunchError(f"launch interrupted by signal {interrupted}")
+
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                stop_group(child)
+                raise LaunchError("runtime left processes running after exit")
+            if status != 0:
+                raise LaunchError(f"runtime exited with status {status}")
+    finally:
+        for signum, handler in handlers.items():
+            signal.signal(signum, handler)
+
+
+def commit(profile, work):
+    for name in STATE_DIRS:
+        validate_tree(work / name)
+    for name in ("cache", "media"):
+        shutil.rmtree(work / name)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="ascii",
+                                     prefix=".current-", dir=profile, delete=False) as pointer:
+        pointer_path = Path(pointer.name)
+        try:
+            pointer.write(work.name + "\n")
+            pointer.flush()
+            os.fsync(pointer.fileno())
+            pointer.close()
+            os.replace(pointer_path, profile / "current")
+        finally:
+            pointer_path.unlink(missing_ok=True)
+
+
+def launch(args):
+    device, app = args.device, args.app
+    if device != "RH-29":
+        raise LaunchError("supported device is RH-29")
+    if not app or app != app.strip() or app.startswith("-") or not app.isprintable():
+        raise LaunchError("invalid installed app name")
+    media = args.media.resolve()
+    runtime = args.runtime.resolve()
+    profile = args.profile.resolve()
+    seed = args.seed_profile.resolve() if args.seed_profile else None
+    if media.suffix.lower() not in (".zip", ".ngage"):
+        raise LaunchError("mounted media must have a .zip or .ngage extension")
+    if media.is_relative_to(profile) or runtime.is_relative_to(profile):
+        raise LaunchError("runtime and original media must be outside the writable profile")
+    if seed is not None:
+        if seed.is_relative_to(profile) or profile.is_relative_to(seed):
+            raise LaunchError("seed profile and writable profile must be separate")
+    check_identity(runtime, args.runtime_sha256, "runtime")
+    check_identity(media, args.media_sha256, "media")
+    if not os.access(runtime, os.X_OK):
+        raise LaunchError("runtime is not executable")
+
+    open_profile(profile)
+    lock_fd = os.open(profile / ".launch-lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(lock_fd, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise LaunchError("profile is already in use") from error
+        previous = read_current(profile)
+        if previous is None and seed is not None:
+            validate_tree(seed)
+        for candidate in profile.iterdir():
+            if (candidate != previous and GENERATION.fullmatch(candidate.name)
+                    and candidate.is_dir() and not candidate.is_symlink()):
+                shutil.rmtree(candidate)
+        work = profile / ("run-" + uuid.uuid4().hex)
+        work.mkdir(mode=0o700)
+        try:
+            initialize(work, previous or seed)
+            (work / "media").mkdir()
+            mounted = work / "media" / media.name
+            shutil.copyfile(media, mounted)
+            check_identity(mounted, args.media_sha256, "staged media")
+            run_child([str(runtime), "--fullscreen", "--device", device, "--mount",
+                       str(mounted), "--run", app], work, lock.fileno())
+            commit(profile, work)
+        finally:
+            if read_current(profile) != work:
+                shutil.rmtree(work, ignore_errors=True)
+        if previous:
+            shutil.rmtree(previous, ignore_errors=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime", required=True, type=Path)
+    parser.add_argument("--runtime-sha256", required=True)
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--media", required=True, type=Path)
+    parser.add_argument("--media-sha256", required=True)
+    parser.add_argument("--app", required=True)
+    parser.add_argument("--profile", required=True, type=Path)
+    parser.add_argument("--seed-profile", type=Path)
+    try:
+        launch(parser.parse_args())
+    except (LaunchError, OSError, UnicodeError) as error:
+        print(f"tacoshell-launch: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,872 @@
+#!/usr/bin/env python3
+"""Check the authored fixture in a pinned RetroArch inside a sealed container."""
+
+import argparse
+from dataclasses import dataclass, field
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Optional
+import uuid
+import zlib
+
+sys.dont_write_bytecode = True
+
+BASE_IMAGE = "ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
+SNAPSHOT = "20261214T000000Z"
+PACKAGE = "retroarch=1.22.2+dfsg-2ubuntu1"
+PACKAGE_SHA256 = "c711566739179484e8b078c484fdc021d4ecbcd3fbe1bfd86637e13acfeadb4d"
+BINARY_SHA256 = "b74b401106ecac95029737f859ef784ad9ac8f5a57651c39ff9769e370312fe5"
+FRONTEND_VERSION = "1.22.2"
+HEADER_URL = ("https://raw.githubusercontent.com/libretro/RetroArch/"
+              "69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576/libretro-common/include/libretro.h")
+HEADER_SHA256 = "bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb"
+
+# The ca-certificates bootstrap is the only step without TLS peer checking; apt
+# still checks the signed index. mkdir precedes ADD, so --chmod does not make the
+# directory unreadable to the non-root user that runs the check.
+DOCKERFILE = rf"""FROM {BASE_IMAGE}
+ARG SNAPSHOT={SNAPSHOT}
+RUN rm -f /etc/apt/sources.list.d/ubuntu.sources && \
+    printf 'Types: deb\nURIs: https://snapshot.ubuntu.com/ubuntu/%s/\nSuites: resolute resolute-updates resolute-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' "$SNAPSHOT" > /etc/apt/sources.list.d/snapshot.sources && \
+    apt-get -o Acquire::Retries=5 -o Acquire::https::Verify-Peer=false update && \
+    apt-get -o Acquire::Retries=5 -o Acquire::https::Verify-Peer=false install -y --no-install-recommends ca-certificates && \
+    apt-get -o Acquire::Retries=5 update && \
+    cd /tmp && \
+    apt-get -o Acquire::Retries=5 download {PACKAGE} && \
+    printf '%s  %s\n' {PACKAGE_SHA256} retroarch_*.deb | sha256sum -c - && \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends ./retroarch_*.deb xvfb xauth libgl1-mesa-dri libgl1 python3 gcc cmake make libc6-dev xdotool && \
+    rm -f /tmp/retroarch_*.deb
+RUN mkdir -p /opt/libretro
+ADD --checksum=sha256:{HEADER_SHA256} --chmod=0644 {HEADER_URL} /opt/libretro/libretro.h
+"""
+
+OUTCOMES = {"pass": 0, "harness-error": 2, "hang": 10, "crash": 11, "missing-save": 12,
+            "missing-input": 13, "blank-frame": 14, "stale-frame": 15, "mismatch": 16}
+
+# Everything the container can see of the checkout. Never the repository root.
+MOUNTS = ("CMakeLists.txt", "include", "src", "tests/fixtures", "tests/scenarios",
+          "tests/retroarch_fault_core.c", "tools/retroarch-check", "tools/tacoshell-launch")
+
+# Failures the check can produce for real, to show that it reports them. The
+# first group lives in the test-only core; the others change only the setup.
+CORE_FAULTS = ("blank", "stale", "no-save", "hang", "hang-close")
+FAULTS = ("no-input", "blank", "stale", "no-save", "drop-save", "hang", "hang-close")
+
+# (case, input mode, fault, expected outcome)
+SELF_TEST_CASES = (
+    ("pass", "remote", None, "pass"),
+    ("pass-xdotool", "xdotool", None, "pass"),
+    ("no-input", "remote", "no-input", "missing-input"),
+    ("blank", "remote", "blank", "blank-frame"),
+    ("stale", "remote", "stale", "stale-frame"),
+    ("no-save", "remote", "no-save", "missing-save"),
+    ("drop-save", "remote", "drop-save", "missing-save"),
+    ("hang", "remote", "hang", "hang"),
+    ("hang-close", "remote", "hang-close", "hang"),
+)
+
+BUILD_DEADLINE = 1200
+COMMAND_PORT = 55355
+REMOTE_PORT = 55400
+SAVE_NAME = "keypad-counter.srm"
+SHOT_NAME = "keypad-counter.png"
+RESEND_AFTER = 2.0
+SETTLE_WINDOW = 3.0
+PACING_FRAMES = (60, 660)
+PACING_DEADLINE = 60
+PACING_LINE = re.compile(r"pacing: [0-9]+\.[0-9] fps")
+
+
+class HarnessError(Exception):
+    """The check itself could not produce a verdict."""
+
+
+class Incomplete(Exception):
+    """A PNG that is still being written."""
+
+
+class Deadline(Exception):
+    pass
+
+
+class Exited(Exception):
+    pass
+
+
+class Interrupted(BaseException):
+    pass
+
+
+@dataclass
+class Run:
+    """What one frontend launch left behind."""
+
+    timed_out: bool = False
+    status: Optional[int] = None
+    leftover: bool = False
+    save: Optional[bytes] = None
+    frames: dict = field(default_factory=dict)
+    early_exit: bool = False
+
+
+def load_scenario(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise HarnessError(f"unreadable scenario: {error}") from error
+
+    def require(condition, what):
+        if not condition:
+            raise HarnessError(f"invalid scenario: {what}")
+
+    def number(value, low, high):
+        return type(value) is int and low <= value <= high
+
+    def lower_hex(value, length):
+        return type(value) is str and re.fullmatch(f"[0-9a-f]{{{length}}}", value) is not None
+
+    keys = {"width", "height", "marker_color", "background_color", "button_id", "key",
+            "rows", "save_hex", "empty_save_hex"}
+    require(type(data) is dict and set(data) == keys, "keys")
+    require(number(data["width"], 1, 4096), "width")
+    require(number(data["height"], 1, 4096), "height")
+    require(lower_hex(data["marker_color"], 6), "marker_color")
+    require(lower_hex(data["background_color"], 6), "background_color")
+    require(number(data["button_id"], 0, 15), "button_id")
+    require(type(data["key"]) is str and re.fullmatch("[A-Za-z0-9]+", data["key"]), "key")
+    rows = data["rows"]
+    require(type(rows) is dict and set(rows) == {"before", "after", "restored"}, "rows")
+    require(all(number(row, 0, data["height"] - 1) for row in rows.values()), "row range")
+    require(lower_hex(data["save_hex"], 16), "save_hex")
+    require(lower_hex(data["empty_save_hex"], 16), "empty_save_hex")
+    return data
+
+
+def read_png(data):
+    """Decode an 8-bit RGB PNG to (width, height, rgb bytes)."""
+    signature = b"\x89PNG\r\n\x1a\n"
+    if data[:8] != signature[:len(data[:8])]:
+        raise ValueError("not a PNG")
+    offset, header, compressed = 8, None, b""
+    while True:
+        if offset + 8 > len(data):
+            raise Incomplete
+        length, kind = struct.unpack_from(">I4s", data, offset)
+        body = data[offset + 8:offset + 8 + length]
+        if len(body) != length:
+            raise Incomplete
+        if kind == b"IHDR":
+            header = body
+        elif kind == b"IDAT":
+            compressed += body
+        elif kind == b"IEND":
+            break
+        offset += 12 + length
+    if header is None or len(header) != 13:
+        raise ValueError("PNG without a header")
+    width, height, depth, color, compression, method, interlace = struct.unpack(">IIBBBBB", header)
+    if (depth, color, compression, method, interlace) != (8, 2, 0, 0, 0):
+        raise ValueError("PNG is not plain 8-bit RGB")
+    try:
+        raw = zlib.decompress(compressed)
+    except zlib.error as error:
+        raise ValueError(f"bad PNG data: {error}") from error
+    stride = width * 3
+    if len(raw) != height * (stride + 1):
+        raise ValueError("PNG data has the wrong size")
+
+    pixels, above = bytearray(), bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        kind, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        if kind > 4:
+            raise ValueError("unknown PNG filter")
+        for i in range(stride if kind else 0):
+            left = row[i - 3] if i >= 3 else 0
+            up = above[i]
+            corner = above[i - 3] if i >= 3 else 0
+            if kind == 1:
+                predicted = left
+            elif kind == 2:
+                predicted = up
+            elif kind == 3:
+                predicted = (left + up) // 2
+            else:
+                guess = left + up - corner
+                predicted = min((left, up, corner), key=lambda value: abs(guess - value))
+            row[i] = (row[i] + predicted) & 0xFF
+        pixels += row
+        above = row
+    return width, height, bytes(pixels)
+
+
+def marker_row(frame, scenario):
+    """Return the marker row of an exact fixture frame, otherwise None."""
+    width, height, pixels = frame
+    if (width, height) != (scenario["width"], scenario["height"]):
+        return None
+    marker = bytes.fromhex(scenario["marker_color"]) * width
+    background = bytes.fromhex(scenario["background_color"]) * width
+    rows = [pixels[y * width * 3:(y + 1) * width * 3] for y in range(height)]
+    marked = [y for y, row in enumerate(rows) if row == marker]
+    if len(marked) != 1 or rows.count(background) != height - 1:
+        return None
+    return marked[0]
+
+
+def is_blank(frame):
+    """Report whether a frame is a single colour."""
+    width, height, pixels = frame
+    return pixels == pixels[:3] * (width * height)
+
+
+def usable_save(scenario, save):
+    """Report whether save has the size and tag of a fixture save."""
+    empty = bytes.fromhex(scenario["empty_save_hex"])
+    return save is not None and len(save) == len(empty) and save[:4] == empty[:4]
+
+
+def classify(scenario, first, second):
+    """Name the outcome of run A (first) and the restart, run B (second).
+
+    The order of the rules is the meaning of the outcomes: each one assumes that
+    none of the earlier ones applied. second is None when run B was skipped.
+    """
+    runs = [run for run in (first, second) if run is not None]
+    # A run that had to be signalled can exit 0 with every witness intact, so the
+    # deadline and the exit status outrank what the run left behind.
+    if any(run.timed_out for run in runs):
+        return "hang"
+    if any(run.status != 0 or run.leftover or run.early_exit for run in runs):
+        return "crash"
+    if not usable_save(scenario, first.save):
+        return "missing-save"
+    if any(is_blank(frame) for run in runs for frame in run.frames.values()):
+        return "blank-frame"
+
+    save = bytes.fromhex(scenario["save_hex"])
+    rows = scenario["rows"]
+
+    def row(run, name):
+        return marker_row(run.frames[name], scenario) if name in run.frames else None
+
+    # The save tells whether the input arrived; the picture alone cannot.
+    if first.save == bytes.fromhex(scenario["empty_save_hex"]):
+        return "missing-input"
+    if first.save == save and row(first, "after") == rows["before"]:
+        return "stale-frame"
+    if (first.save != save or row(first, "before") != rows["before"]
+            or row(first, "after") != rows["after"]):
+        return "mismatch"
+    # The row is the evidence of the restore. Run B starts with a copy of the save,
+    # so comparing its save only catches a rewrite.
+    if second is None or second.save != save or row(second, "restored") != rows["restored"]:
+        return "missing-save"
+    return "pass"
+
+
+def pacing_fps(seconds_for_60, seconds_for_660):
+    """Frame rate over the 600 frames between two launches; start-up cancels out."""
+    elapsed = seconds_for_660 - seconds_for_60
+    if elapsed <= 0:
+        raise HarnessError("the longer launch did not take longer; pacing is unmeasurable")
+    return (PACING_FRAMES[1] - PACING_FRAMES[0]) / elapsed
+
+
+def frontend_config(root, input_mode="remote", key="x", fault=None):
+    """Write the RetroArch configuration of one launch and return its path."""
+    settings = {
+        "video_driver": "glcore",
+        "video_vsync": "false",
+        "video_fullscreen": "false",
+        "video_scale": "1.000000",
+        "video_smooth": "false",
+        "video_window_custom_size_enable": "false",
+        # Read the presented picture; the other path reads the core's live buffer.
+        "video_gpu_screenshot": "true",
+        "video_font_enable": "false",
+        "menu_enable_widgets": "false",
+        "suspend_screensaver_enable": "false",
+        "audio_driver": "null",
+        # The only setting found to pace the loop with the null audio driver.
+        "vrr_runloop_enable": "true",
+        "pause_nonactive": "false",
+        "config_save_on_exit": "false",
+        "quit_press_twice": "false",
+        "history_list_enable": "false",
+        "content_runtime_log": "false",
+        "core_info_cache_enable": "false",
+        "network_cmd_enable": "true",
+        "network_cmd_port": str(COMMAND_PORT),
+        "network_remote_enable": "true",
+        "network_remote_enable_user_p1": "true",
+        "network_remote_base_port": str(REMOTE_PORT),
+        "input_autodetect_enable": "false",
+        # Date-stamped names collide within one second.
+        "auto_screenshot_filename": "false",
+        "sort_savefiles_enable": "false",
+        "sort_savefiles_by_content_enable": "false",
+        "save_file_compression": "false",
+        "autosave_interval": "0",
+        "system_directory": root / "system",
+        "savefile_directory": root / "saves",
+        "savestate_directory": root / "states",
+        "screenshot_directory": root / "shots",
+        "cache_directory": root / "cache",
+        "log_dir": root / "logs",
+        "runtime_log_directory": root / "logs",
+        "rgui_config_directory": root / "cfg",
+        "playlist_directory": root / "cfg",
+        "content_history_path": root / "cfg" / "content_history.lpl",
+        "core_options_path": root / "cfg" / "core-options.cfg",
+        "input_remapping_directory": root / "cfg",
+        "libretro_info_path": root / "cfg",
+        "joypad_autoconfig_dir": root / "cfg",
+        "assets_directory": root / "system",
+    }
+    if input_mode == "xdotool":
+        # Fallback: a real key press on the X display instead of the remote pad.
+        settings.update(input_driver="x", input_player1_a=key, network_remote_enable="false")
+    if fault == "no-input":
+        # The press is sent as usual, but nothing is left to receive it.
+        if input_mode == "xdotool":
+            settings["input_player1_a"] = "nul"
+        else:
+            settings["network_remote_enable"] = "false"
+    path = root / "retroarch.cfg"
+    path.write_text("".join(f'{key} = "{value}"\n' for key, value in settings.items()),
+                    encoding="utf-8")
+    return path
+
+
+class Control:
+    """The network command and remote pad ports of one launch.
+
+    Use one instance per launch: a reused socket still holds replies queued by the
+    earlier process. GET_STATUS is never sent, because RetroArch 1.22.2 crashes on
+    it when the core has no info file.
+    """
+
+    def __init__(self, command_port=COMMAND_PORT, remote_port=REMOTE_PORT):
+        self.command = ("127.0.0.1", command_port)
+        self.remote = ("127.0.0.1", remote_port)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+
+    def version(self, timeout):
+        self.socket.sendto(b"VERSION", self.command)
+        self.socket.settimeout(timeout)
+        try:
+            return self.socket.recv(1024).decode("ascii", "replace").strip()
+        except OSError:
+            return None
+
+    def screenshot(self):
+        self.socket.sendto(b"SCREENSHOT", self.command)
+
+    def quit(self):
+        self.socket.sendto(b"QUIT", self.command)
+
+    def pad(self, state, button):
+        # port 0, device 1 (joypad), index 0, button id, pressed state
+        self.socket.sendto(struct.pack("<iiiiH2x", 0, 1, 0, button, state), self.remote)
+
+    def close(self):
+        self.socket.close()
+
+
+def load_launcher(path):
+    loader = importlib.machinery.SourceFileLoader("tacoshell_launch", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+def screenshot(control, child, shots, deadline):
+    path = shots / SHOT_NAME
+    if path.exists():
+        path.unlink()
+    end = time.monotonic() + deadline
+    resend = 0.0
+    while time.monotonic() < end:
+        if time.monotonic() >= resend:
+            control.screenshot()
+            resend = time.monotonic() + RESEND_AFTER
+        if path.exists():
+            try:
+                frame = read_png(path.read_bytes())
+            except Incomplete:
+                pass
+            else:
+                path.unlink()
+                return frame
+        if child.poll() is not None:
+            raise Exited
+        time.sleep(0.02)
+    raise Deadline
+
+
+def settled_frame(control, child, shots, scenario, row, deadline):
+    """Capture until the marker reaches row or the settle window closes."""
+    end = time.monotonic() + SETTLE_WINDOW
+    while True:
+        frame = screenshot(control, child, shots, deadline)
+        if marker_row(frame, scenario) == row or time.monotonic() >= end:
+            return frame
+        time.sleep(0.05)
+
+
+def make_root():
+    root = Path(tempfile.mkdtemp(prefix="retroarch-run-"))
+    for name in ("home", "cwd", "system", "saves", "states", "shots", "logs", "cfg", "cache",
+                 "xdg/config", "xdg/data", "xdg/cache", "xdg/state"):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    (root / "xdg" / "runtime").mkdir(mode=0o700)
+    return root
+
+
+def environment(root, fault=None):
+    env = {name: os.environ[name] for name in ("PATH", "DISPLAY", "XAUTHORITY")
+           if name in os.environ}
+    env.update(LANG="C.UTF-8", HOME=str(root / "home"),
+               XDG_CONFIG_HOME=str(root / "xdg" / "config"),
+               XDG_DATA_HOME=str(root / "xdg" / "data"),
+               XDG_CACHE_HOME=str(root / "xdg" / "cache"),
+               XDG_STATE_HOME=str(root / "xdg" / "state"),
+               XDG_RUNTIME_DIR=str(root / "xdg" / "runtime"))
+    if fault in CORE_FAULTS:
+        env["TACO_FAULT"] = fault
+    return env
+
+
+def group_alive(pid):
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def start_frontend(root, config, core, content, log, options=(), fault=None):
+    command = ["retroarch", "--verbose", "--config", str(config), *options,
+               "-L", str(core), str(content)]
+    return subprocess.Popen(command, cwd=root / "cwd", env=environment(root, fault), stdout=log,
+                            stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def await_version(control, child, deadline):
+    """Wait until the running frontend answers with the pinned version."""
+    end = time.monotonic() + deadline
+    while True:
+        if child.poll() is not None:
+            raise Exited
+        reply = control.version(0.2)
+        if reply == FRONTEND_VERSION:
+            return
+        if reply is not None:
+            raise HarnessError(f"unexpected frontend version {reply!r}")
+        if time.monotonic() >= end:
+            raise Deadline
+
+
+def launch(launcher, root, core, content, deadlines, play, input_mode="remote", key="x",
+           fault=None):
+    """Start RetroArch, let play(control, child, run) drive it, then quit it."""
+    run = Run()
+    config = frontend_config(root, input_mode, key, fault)
+    with (root / "ra.log").open("wb") as log:
+        child = start_frontend(root, config, core, content, log, fault=fault)
+        control = Control()
+        try:
+            await_version(control, child, deadlines.ready_deadline)
+            play(control, child, run)
+            # A frontend leaving on its own can exit 0 with every witness intact,
+            # so it must still answer before it is asked to quit. The new socket
+            # holds no queued reply.
+            probe = Control()
+            try:
+                await_version(probe, child, deadlines.ready_deadline)
+            finally:
+                probe.close()
+            control.quit()
+            try:
+                child.wait(timeout=deadlines.quit_deadline)
+            except subprocess.TimeoutExpired:
+                raise Deadline from None
+        except Deadline:
+            run.timed_out = True
+        except Exited:
+            run.early_exit = True
+        finally:
+            control.close()
+            if child.poll() is None:
+                launcher.stop_group(child)
+            elif group_alive(child.pid):
+                run.leftover = True
+                launcher.stop_group(child)
+    run.status = child.returncode
+    save = root / "saves" / SAVE_NAME
+    run.save = save.read_bytes() if save.is_file() else None
+    return run
+
+
+def build_core():
+    source = Path(__file__).resolve().parent.parent
+    build = Path("/tmp/build")
+    for command in (
+            ["cmake", "-S", str(source), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release",
+             "-DBUILD_TESTING=OFF", "-DTACOSHELL_LIBRETRO_INCLUDE=/opt/libretro"],
+            ["cmake", "--build", str(build), "--target", "tacoshell_libretro"]):
+        done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors="replace")
+        if done.returncode != 0:
+            print(done.stdout, file=sys.stderr)
+            raise HarnessError("the fixture core did not build")
+    media = Path("/tmp/media")
+    media.mkdir()
+    content = media / "keypad-counter.taco"
+    shutil.copyfile(source / "tests" / "fixtures" / content.name, content)
+    return build / "tacoshell_libretro.so", content
+
+
+def build_fault_core(launcher):
+    """Build the test-only core that fails on request."""
+    source = Path(__file__).resolve().parent.parent
+    core = Path("/tmp/fault/tacoshell_libretro.so")
+    core.parent.mkdir()
+    done = subprocess.run(
+        ["gcc", "-std=c11", "-D_DEFAULT_SOURCE", "-O2", "-fPIC", "-shared", "-Wall", "-Wextra",
+         "-Werror", f"-I{source / 'include'}", f"-I{source / 'src'}", "-isystem", "/opt/libretro",
+         str(source / "tests" / "retroarch_fault_core.c"), str(source / "src" / "session.c"),
+         "-o", str(core)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    if done.returncode != 0:
+        print(done.stdout, file=sys.stderr)
+        raise HarnessError("the fault core did not build")
+    print(f"fault core: sha256={launcher.digest(core)}", flush=True)
+    return core
+
+
+def report(launches):
+    """Explain a non-pass. Prefixes keep log text from looking like a verdict."""
+    for label, root, run in launches:
+        print(f"run {label}: timed_out={run.timed_out} status={run.status} "
+              f"leftover={run.leftover} early_exit={run.early_exit} "
+              f"save={run.save.hex() if run.save else None}")
+        log = root / "ra.log"
+        if log.is_file():
+            for line in log.read_text(errors="replace").splitlines()[-40:]:
+                print(f"ra {label}| {line}")
+
+
+def prepare():
+    """Check the pinned frontend and build the fixture core inside the container."""
+    source = Path(__file__).resolve().parent.parent
+    launcher = load_launcher(source / "tools" / "tacoshell-launch")
+    scenario = load_scenario(source / "tests" / "scenarios" / "keypad-counter.json")
+    binary = Path("/usr/bin/retroarch")
+    launcher.check_identity(binary, BINARY_SHA256, "retroarch")
+    core, content = build_core()
+    print(f"frontend: {FRONTEND_VERSION} sha256={BINARY_SHA256}")
+    print(f"core: sha256={launcher.digest(core)}", flush=True)
+    return launcher, scenario, core, content
+
+
+def measure_pacing(input_mode):
+    """Time a short and a long launch. Return None, or the outcome that stopped it.
+
+    Audio goes to the null driver: nothing about sound is checked, only how fast
+    frames go by.
+    """
+    launcher, scenario, core, content = prepare()
+    times = []
+    for frames in PACING_FRAMES:
+        root = make_root()
+        config = frontend_config(root, input_mode, scenario["key"])
+        with (root / "ra.log").open("wb") as log:
+            began = time.monotonic()
+            child = start_frontend(root, config, core, content, log,
+                                   [f"--max-frames={frames}"])
+            try:
+                child.wait(timeout=PACING_DEADLINE)
+                times.append(time.monotonic() - began)
+                failure = "crash" if child.returncode != 0 or group_alive(child.pid) else None
+            except subprocess.TimeoutExpired:
+                failure = "hang"
+            finally:
+                if child.poll() is None or group_alive(child.pid):
+                    launcher.stop_group(child)
+        if failure:
+            report([(f"{frames} frames", root, Run(failure == "hang", child.returncode))])
+            return failure
+    print(f"pacing: {pacing_fps(*times):.1f} fps")
+    return None
+
+
+def drive(args):
+    """Run inside the container: two launches, then one verdict."""
+    launcher, scenario, core, content = prepare()
+    rows = scenario["rows"]
+    if args.fault in CORE_FAULTS:
+        core = build_fault_core(launcher)
+
+    def capture(control, child, run, root, name):
+        run.frames[name] = settled_frame(control, child, root / "shots", scenario, rows[name],
+                                         args.capture_deadline)
+
+    def press_once(control):
+        if args.input == "xdotool":
+            key = scenario["key"]
+            subprocess.run(["xdotool", "keydown", key, "sleep", "0.2", "keyup", key],
+                           check=True, timeout=10)
+        else:
+            control.pad(1, scenario["button_id"])
+            time.sleep(0.1)
+            control.pad(0, scenario["button_id"])
+
+    def before_and_after(control, child, run):
+        capture(control, child, run, first_root, "before")
+        press_once(control)
+        capture(control, child, run, first_root, "after")
+
+    def restored(control, child, run):
+        capture(control, child, run, second_root, "restored")
+
+    first_root = make_root()
+    keyboard = (args.input, scenario["key"])
+    first = launch(launcher, first_root, core, content, args, before_and_after, *keyboard,
+                   fault=args.fault)
+    second_root, second = None, None
+    # A restart proves nothing after a hang, a crash or without a save to restore.
+    if (not first.timed_out and first.status == 0 and not first.leftover and not first.early_exit
+            and usable_save(scenario, first.save)):
+        second_root = make_root()
+        if args.fault != "drop-save":
+            (second_root / "saves" / SAVE_NAME).write_bytes(first.save)
+        second = launch(launcher, second_root, core, content, args, restored, *keyboard,
+                        fault=args.fault)
+
+    for line in (first_root / "ra.log").read_text(errors="replace").splitlines():
+        if "llvmpipe" in line:
+            print(f"renderer: {line.strip()}")
+            break
+    name = classify(scenario, first, second)
+    if name != "pass":
+        report([(label, root, run) for label, root, run in
+                (("A", first_root, first), ("B", second_root, second)) if run is not None])
+    return name
+
+
+def in_container(args):
+    try:
+        name = measure_pacing(args.input) if args.measure_pacing else drive(args)
+    except Exception as error:
+        print(f"retroarch-check: {error}", file=sys.stderr)
+        name = "harness-error"
+    sys.stderr.flush()
+    if name is None:  # a measurement has no verdict
+        return 0
+    print(f"outcome: {name}", flush=True)
+    return OUTCOMES[name]
+
+
+def image_tag():
+    return "tacoshell-retroarch-check:" + hashlib.sha256(DOCKERFILE.encode()).hexdigest()[:12]
+
+
+def container_name():
+    return f"tacoshell-ra-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def docker_run_command(root, name, image, inner, uid, gid):
+    command = ["docker", "run", "--rm", "--init", "--name", name, "--pull", "never",
+               "--platform", "linux/amd64", "--network", "none", "--read-only",
+               "--tmpfs", "/tmp:rw,exec,size=256m", "--cap-drop", "ALL",
+               "--security-opt", "no-new-privileges", "--ulimit", "core=0",
+               "--user", f"{uid}:{gid}"]
+    for relative in MOUNTS:
+        source = root
+        for part in relative.split("/"):
+            source = source / part
+            if source.is_symlink():
+                raise HarnessError(f"refusing to mount a symlink: {relative}")
+        if not source.exists():
+            raise HarnessError(f"missing mount source: {relative}")
+        if "," in str(source):
+            raise HarnessError("the checkout path must not contain a comma")
+        command += ["--mount", f"type=bind,source={source},target=/src/{relative},readonly"]
+    return command + [image, *inner]
+
+
+def inner_command(args):
+    command = ["xvfb-run", "-a", "-s", "-screen 0 640x480x24 -nolisten tcp",
+               "python3", "-I", "-B", "/src/tools/retroarch-check", "--in-container"]
+    for option in ("ready_deadline", "capture_deadline", "quit_deadline", "input"):
+        command += ["--" + option.replace("_", "-"), str(getattr(args, option))]
+    if args.fault:
+        command += ["--fault", args.fault]
+    if args.measure_pacing:
+        command.append("--measure-pacing")
+    return command
+
+
+def run_container(args, name, image, command):
+    """Run the prepared container and turn its output into an outcome name.
+
+    Return None for a completed pacing measurement, which has no verdict. In the
+    self-test a container that overran is "host-deadline", which no case expects,
+    so only a detection made inside the container counts as a hang.
+    """
+    try:
+        done = subprocess.run(command, stdout=subprocess.PIPE, timeout=args.container_deadline)
+    except subprocess.TimeoutExpired as expired:
+        subprocess.run(["docker", "kill", name], capture_output=True, timeout=60)
+        # Keep what the driver said, but no verdict from a run that overran.
+        for line in (expired.stdout or b"").decode("utf-8", "replace").splitlines():
+            if not line.startswith("outcome: "):
+                print(line)
+        print(f"retroarch-check: no result within {args.container_deadline:g} s", file=sys.stderr)
+        return "host-deadline" if args.self_test else "hang"
+    outcome, measured = None, False
+    for line in done.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("outcome: "):
+            outcome = line[len("outcome: "):]
+        else:
+            measured = measured or PACING_LINE.fullmatch(line) is not None
+            print(line)
+    if args.measure_pacing:
+        if outcome is None and measured and done.returncode == 0:
+            return None
+        if outcome not in ("hang", "crash"):
+            print(f"retroarch-check: no pacing result (container exit {done.returncode})",
+                  file=sys.stderr)
+            return "harness-error"
+    # A pass needs both the line and a clean container exit. For anything else the
+    # line decides, because xvfb-run cleanup can change the exit status.
+    if outcome not in OUTCOMES or (outcome == "pass" and done.returncode != 0):
+        print(f"retroarch-check: no usable verdict (container exit {done.returncode})",
+              file=sys.stderr)
+        return "harness-error"
+    return outcome
+
+
+def remove_container(name):
+    """Remove a container, reporting a failure without replacing the verdict."""
+    try:
+        done = subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        problem = str(error)
+    else:
+        problem = done.stderr.decode("utf-8", "replace").strip()
+        # --rm usually got there first, or is still at it after a kill.
+        done_elsewhere = ("No such container", "is already in progress")
+        if done.returncode == 0 or any(text in problem for text in done_elsewhere):
+            return
+    print(f"retroarch-check: could not remove {name}: {problem}", file=sys.stderr)
+
+
+def host(args):
+    root = Path(__file__).resolve().parent.parent
+    name = container_name()
+    image = image_tag()
+    handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+    def interrupt(signum, _frame):
+        raise Interrupted(signum)
+
+    for signum in handled:
+        signal.signal(signum, interrupt)
+    started = False
+    outcome, self_test_passed = None, None
+    try:
+        if shutil.which("docker") is None:
+            raise HarnessError("docker is not installed")
+        uid, gid = os.getuid() or 65534, os.getgid() or 65534
+
+        def command_for(options, name):
+            return docker_run_command(root, name, image, inner_command(options), uid, gid)
+
+        command = command_for(args, name)  # refuses a bad mount before the build
+        print(f"image: {image}", flush=True)
+        # The Dockerfile arrives on stdin, so the build has no context to leak.
+        built = subprocess.run(["docker", "build", "--platform", "linux/amd64", "-t", image, "-"],
+                               input=DOCKERFILE.encode(), stdout=sys.stderr,
+                               timeout=BUILD_DEADLINE)
+        if built.returncode != 0:
+            raise HarnessError("the host image did not build")
+        started = True
+        if args.self_test:
+            self_test_passed = True
+            for case, input_mode, fault, expected in SELF_TEST_CASES:
+                options = argparse.Namespace(**{**vars(args), "input": input_mode, "fault": fault})
+                name, started = container_name(), True
+                actual = run_container(options, name, image, command_for(options, name))
+                remove_container(name)
+                started = False  # nothing left for the cleanup below
+                print(f"self-test: {case} expected {expected} got {actual}", flush=True)
+                self_test_passed = self_test_passed and actual == expected
+        else:
+            outcome = run_container(args, name, image, command)
+    except Interrupted as error:
+        print(f"retroarch-check: interrupted by signal {error.args[0]}", file=sys.stderr)
+        outcome = "harness-error"
+    except (HarnessError, OSError, subprocess.SubprocessError) as error:
+        print(f"retroarch-check: {error}", file=sys.stderr)
+        outcome = "harness-error"
+    finally:
+        for signum in handled:
+            signal.signal(signum, signal.SIG_IGN)
+        if started:
+            remove_container(name)
+    if outcome is None:
+        if self_test_passed is None:  # a measurement has no verdict
+            return 0
+        print(f"self-test: {'ok' if self_test_passed else 'failed'}", flush=True)
+        return 0 if self_test_passed else 1
+    print(f"outcome: {outcome}", flush=True)
+    return OUTCOMES[outcome]
+
+
+def seconds(text):
+    value = float(text)
+    if not 0 < value <= 3600:
+        raise argparse.ArgumentTypeError("expected seconds above 0 and at most 3600")
+    return value
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--in-container", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--ready-deadline", type=seconds, default=30.0)
+    parser.add_argument("--capture-deadline", type=seconds, default=10.0)
+    parser.add_argument("--quit-deadline", type=seconds, default=10.0)
+    parser.add_argument("--container-deadline", type=seconds, default=120.0)
+    parser.add_argument("--input", choices=("remote", "xdotool"), default="remote",
+                        help="how the button is pressed (default: remote pad)")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--measure-pacing", action="store_true",
+                       help="report the frame rate instead of checking the fixture")
+    modes.add_argument("--fault", choices=FAULTS,
+                       help="produce one failure on purpose, to see the check report it")
+    modes.add_argument("--self-test", action="store_true",
+                       help="run the pass cases and every fault and compare the outcomes")
+    args = parser.parse_args(argv)
+    return in_container(args) if args.in_container else host(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
