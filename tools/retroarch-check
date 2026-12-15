@@ -53,7 +53,8 @@ RUN mkdir -p /opt/libretro
 ADD --checksum=sha256:{HEADER_SHA256} --chmod=0644 {HEADER_URL} /opt/libretro/libretro.h
 """
 
-OUTCOMES = {"pass": 0, "harness-error": 2, "hang": 10, "crash": 11, "mismatch": 16}
+OUTCOMES = {"pass": 0, "harness-error": 2, "hang": 10, "crash": 11, "missing-save": 12,
+            "missing-input": 13, "blank-frame": 14, "stale-frame": 15, "mismatch": 16}
 
 # Everything the container can see of the checkout. Never the repository root.
 MOUNTS = ("CMakeLists.txt", "include", "src", "tests/fixtures", "tests/scenarios",
@@ -204,8 +205,24 @@ def marker_row(frame, scenario):
     return marked[0]
 
 
+def is_blank(frame):
+    """Report whether a frame is a single colour."""
+    width, height, pixels = frame
+    return pixels == pixels[:3] * (width * height)
+
+
+def usable_save(scenario, save):
+    """Report whether save has the size and tag of a fixture save."""
+    empty = bytes.fromhex(scenario["empty_save_hex"])
+    return save is not None and len(save) == len(empty) and save[:4] == empty[:4]
+
+
 def classify(scenario, first, second):
-    """Name the outcome of run A (first) and the restart, run B (second)."""
+    """Name the outcome of run A (first) and the restart, run B (second).
+
+    The order of the rules is the meaning of the outcomes: each one assumes that
+    none of the earlier ones applied. second is None when run B was skipped.
+    """
     runs = [run for run in (first, second) if run is not None]
     # A run that had to be signalled can exit 0 with every witness intact, so the
     # deadline and the exit status outrank what the run left behind.
@@ -213,17 +230,28 @@ def classify(scenario, first, second):
         return "hang"
     if any(run.status != 0 or run.leftover for run in runs):
         return "crash"
+    if not usable_save(scenario, first.save):
+        return "missing-save"
+    if any(is_blank(frame) for run in runs for frame in run.frames.values()):
+        return "blank-frame"
 
     save = bytes.fromhex(scenario["save_hex"])
     rows = scenario["rows"]
 
-    def shows(run, name):
-        return name in run.frames and marker_row(run.frames[name], scenario) == rows[name]
+    def row(run, name):
+        return marker_row(run.frames[name], scenario) if name in run.frames else None
 
-    if (second is not None and first.save == save and second.save == save
-            and shows(first, "before") and shows(first, "after") and shows(second, "restored")):
-        return "pass"
-    return "mismatch"
+    # The save tells whether the input arrived; the picture alone cannot.
+    if first.save == bytes.fromhex(scenario["empty_save_hex"]):
+        return "missing-input"
+    if first.save == save and row(first, "after") == rows["before"]:
+        return "stale-frame"
+    if (first.save != save or row(first, "before") != rows["before"]
+            or row(first, "after") != rows["after"]):
+        return "mismatch"
+    if second is None or second.save != save or row(second, "restored") != rows["restored"]:
+        return "missing-save"
+    return "pass"
 
 
 def frontend_config(root):
@@ -453,9 +481,9 @@ def build_core():
     return build / "tacoshell_libretro.so", content
 
 
-def report(roots, runs):
+def report(launches):
     """Explain a non-pass. Prefixes keep log text from looking like a verdict."""
-    for label, root, run in zip("AB", roots, runs):
+    for label, root, run in launches:
         print(f"run {label}: timed_out={run.timed_out} status={run.status} "
               f"leftover={run.leftover} save={run.save.hex() if run.save else None}")
         log = root / "ra.log"
@@ -496,10 +524,13 @@ def drive(args):
 
     first_root = make_root()
     first = launch(launcher, first_root, core, content, args, before_and_after)
-    second_root = make_root()
-    if first.save is not None:
+    second_root, second = None, None
+    # A restart proves nothing after a hang, a crash or without a save to restore.
+    if (not first.timed_out and first.status == 0 and not first.leftover
+            and usable_save(scenario, first.save)):
+        second_root = make_root()
         (second_root / "saves" / SAVE_NAME).write_bytes(first.save)
-    second = launch(launcher, second_root, core, content, args, restored)
+        second = launch(launcher, second_root, core, content, args, restored)
 
     for line in (first_root / "ra.log").read_text(errors="replace").splitlines():
         if "llvmpipe" in line:
@@ -507,7 +538,8 @@ def drive(args):
             break
     name = classify(scenario, first, second)
     if name != "pass":
-        report((first_root, second_root), (first, second))
+        report([(label, root, run) for label, root, run in
+                (("A", first_root, first), ("B", second_root, second)) if run is not None])
     return name
 
 
@@ -524,6 +556,10 @@ def in_container(args):
 
 def image_tag():
     return "tacoshell-retroarch-check:" + hashlib.sha256(DOCKERFILE.encode()).hexdigest()[:12]
+
+
+def container_name():
+    return f"tacoshell-ra-{os.getpid()}-{uuid.uuid4().hex[:8]}"
 
 
 def docker_run_command(root, name, image, inner, uid, gid):
@@ -558,8 +594,12 @@ def run_container(args, name, image, command):
     """Run the prepared container and turn its output into an outcome name."""
     try:
         done = subprocess.run(command, stdout=subprocess.PIPE, timeout=args.container_deadline)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as expired:
         subprocess.run(["docker", "kill", name], capture_output=True, timeout=60)
+        # Keep what the driver said, but no verdict from a run that overran.
+        for line in (expired.stdout or b"").decode("utf-8", "replace").splitlines():
+            if not line.startswith("outcome: "):
+                print(line)
         print(f"retroarch-check: no result within {args.container_deadline:g} s", file=sys.stderr)
         return "hang"
     outcome = None
@@ -579,7 +619,7 @@ def run_container(args, name, image, command):
 
 def host(args):
     root = Path(__file__).resolve().parent.parent
-    name = f"tacoshell-ra-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    name = container_name()
     image = image_tag()
     handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 

@@ -1,5 +1,6 @@
 """Check the retroarch-check verdict, readers, commands and host deadline without Docker."""
 
+from argparse import Namespace
 from contextlib import contextmanager
 import hashlib
 import importlib.machinery
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -44,6 +46,9 @@ if args[0] == "build":
         sys.exit(1)
     if mode == "build-sleep":
         hold()
+elif args[0] == "rm" and mode == "sleep":
+    open(os.environ["STANDIN_CLEANUP"], "w").close()
+    time.sleep(0.5)
 elif args[0] == "run":
     if mode == "silent":
         sys.exit(0)
@@ -365,6 +370,76 @@ def check_dockerfile(tool):
     assert -1 < text.find("mkdir -p /opt/libretro") < text.find("\nADD --checksum=")
 
 
+FRONTEND = """
+import signal, subprocess, sys, time
+mode = sys.argv[-1]
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+if mode == "leftover":
+    subprocess.Popen(["sleep", "60"])
+    time.sleep(0.5)
+elif mode == "clean":
+    time.sleep(0.5)
+else:
+    time.sleep(60)
+"""
+
+
+def check_launch(tool, root):
+    """Drive launch() against a stand-in frontend and a stand-in control."""
+    launcher = tool.load_launcher(root / "tools" / "tacoshell-launch")
+    controls = []
+
+    class FakeControl:
+        def __init__(self):
+            controls.append(self)
+            self.reply = "1.22.2"
+            self.closed = False
+
+        def version(self, timeout):
+            time.sleep(0.3)  # long enough for the stand-in to install its handler
+            return self.reply
+
+        def quit(self):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    real, path = tool.Control, os.environ["PATH"]
+    with TemporaryDirectory() as temporary:
+        frontend = Path(temporary) / "retroarch"
+        frontend.write_text(f"#!{sys.executable}\n{FRONTEND}")
+        frontend.chmod(0o700)
+        tool.Control = FakeControl
+        os.environ["PATH"] = f"{temporary}{os.pathsep}{path}"
+
+        def launch(mode, quit_deadline=5.0, play=lambda control, child, run: None):
+            run_root = tool.make_root()
+            try:
+                deadlines = Namespace(ready_deadline=10.0, quit_deadline=quit_deadline)
+                return tool.launch(launcher, run_root, "core.so", mode, deadlines, play)
+            finally:
+                shutil.rmtree(run_root)
+
+        try:
+            clean = launch("clean")
+            assert (clean.timed_out, clean.status, clean.leftover) == (False, 0, False), clean
+            # Exit 0 after the check had to send SIGTERM is still a hang.
+            stuck = launch("close-hang", quit_deadline=1.0)
+            assert (stuck.timed_out, stuck.status) == (True, 0), stuck
+
+            def capture_deadline(control, child, run):
+                raise tool.Deadline
+
+            assert launch("play-hang", play=capture_deadline).timed_out
+            leftover = launch("leftover")
+            assert (leftover.status, leftover.leftover) == (0, True), leftover
+            assert len(controls) == 4 and all(control.closed for control in controls)
+        finally:
+            tool.Control = real
+            os.environ["PATH"] = path
+
+
 def check_host(tool_path, root):
     """Drive the host side against a stand-in docker."""
     with TemporaryDirectory() as temporary:
@@ -372,12 +447,13 @@ def check_host(tool_path, root):
         standin = base / "docker"
         standin.write_text(f"#!{sys.executable}\n{STANDIN}")
         standin.chmod(0o700)
-        log, ready = base / "log", base / "ready"
+        log, ready, cleanup = base / "log", base / "ready", base / "cleanup"
         env = {**os.environ, "PATH": f"{base}{os.pathsep}{os.environ['PATH']}",
-               "STANDIN_LOG": str(log), "STANDIN_READY": str(ready)}
+               "STANDIN_LOG": str(log), "STANDIN_READY": str(ready),
+               "STANDIN_CLEANUP": str(cleanup)}
 
         def start(mode, *options, path=None):
-            for stale in (log, ready):
+            for stale in (log, ready, cleanup):
                 if stale.exists():
                     stale.unlink()
             changed = {**env, "STANDIN_MODE": mode}
@@ -428,6 +504,12 @@ def check_host(tool_path, root):
                     assert time.monotonic() < end and child.poll() is None, mode
                     time.sleep(0.02)
                 child.send_signal(signum)
+                if mode == "sleep":
+                    # A repeated interrupt must not abort the container removal.
+                    while not cleanup.exists():
+                        assert time.monotonic() < end and child.poll() is None, mode
+                        time.sleep(0.02)
+                    child.send_signal(signum)
                 status, calls = finish(child)
                 assert status == 2, (mode, signum, status)
                 if mode == "sleep":
@@ -453,6 +535,7 @@ def main(tool_path):
     check_docker_command(tool, root)
     check_config(tool)
     check_dockerfile(tool)
+    check_launch(tool, root)
     check_host(tool_path, root)
     print("retroarch_check: ok")
 
