@@ -10,6 +10,14 @@
     } \
 } while (0)
 
+static int silent(const int16_t *samples)
+{
+    for (size_t i = 0; i < TACO_AUDIO_SAMPLES; ++i)
+        if (samples[i])
+            return 0;
+    return 1;
+}
+
 int main(void)
 {
     uint32_t pixels[TACO_PIXEL_COUNT + 1] = {0};
@@ -40,9 +48,10 @@ int main(void)
 
     CHECK(taco_step(session, 1, TACO_KEY_ACTION, pixels, TACO_PIXEL_COUNT,
                     samples, TACO_AUDIO_SAMPLES) == 1);
-    CHECK(taco_progress(session) == 1 && !samples[0]);
+    CHECK(taco_progress(session) == 1 && silent(samples));
     CHECK(taco_step(session, 1, TACO_KEY_IDLE, pixels, TACO_PIXEL_COUNT,
                     samples, TACO_AUDIO_SAMPLES) == 1);
+    CHECK(silent(samples));
     CHECK(taco_step(session, 1, TACO_KEY_ACTION, pixels, TACO_PIXEL_COUNT,
                     samples, TACO_AUDIO_SAMPLES) == 1);
     CHECK(taco_progress(session) == 2);

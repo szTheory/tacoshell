@@ -15,7 +15,8 @@ TacoShell is an emulator project for the original Nokia N-Gage hardware family.
   Minimize discoveries into ordinary regression tests.
 - Keep owner data, firmware, game files and raw playtest logs in `.local/` or
   outside the checkout. Commit only deliberately publishable, rights-cleared
-  materials. Read [maintainer workflow](docs/maintainer-workflow.md) before
+  materials. Facts about a maintainer's game library or machine go there too,
+  never into tracked files. Read [maintainer workflow](docs/maintainer-workflow.md) before
   committing or packaging. Never include private source locations in public files.
 - Maintainers with planning access should read `.planning/bootstrap/START-HERE.md`
   before OpenGSD kickoff and keep `.planning` in its own ignored Git checkout.
