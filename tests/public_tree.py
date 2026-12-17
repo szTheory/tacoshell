@@ -52,6 +52,19 @@ def main(guard):
             commit(repo, "notes", "see /" + top + "/someone/file\n")
             assert check(repo, "--index") == 1, top
             assert check(repo, "--history", "HEAD") == 1, top
+            git(repo, "rm", "-q", "notes")
+            git(repo, "commit", "-qm", "c")
+            assert check(repo, "--index") == 0, top
+            assert check(repo, "--history", "HEAD") == 1, top
+
+        repo = new("message")
+        git(repo, "commit", "-qm", "from /" + "home/someone", "--allow-empty")
+        assert check(repo, "--history", "HEAD") == 1
+
+        repo = new("runner")
+        commit(repo, "notes", "cache in /" + "home/runner/work\n")
+        assert check(repo, "--index") == 0
+        assert check(repo, "--history", "HEAD") == 0
 
         source = new("full")
         commit(source, "second", "clean\n")
