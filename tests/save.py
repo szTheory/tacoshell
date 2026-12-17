@@ -1,12 +1,17 @@
 """Check tacoshell-save's profile check, snapshot and lock on an authored profile."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import fcntl
 import hashlib
+import importlib.machinery
+import importlib.util
+import io
 import os
 from pathlib import Path
 import re
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -14,7 +19,7 @@ from tempfile import TemporaryDirectory
 sys.dont_write_bytecode = True
 
 APP = "system/eka2l1/drives/c/System/Apps/Invented 0001"
-NAME = re.compile(r"\d{8}T\d{12}Z-(baseline|pre|post)")
+NAME = re.compile(r"\d{8}T\d{12}Z-(baseline|pre|post|drift-[a-f0-9]{12}|pre-restore)")
 CONTENT = {
     "system/eka2l1/devices.yml": b"authored device list\n",
     "cwd/config.yml": b"authored: config\n",
@@ -40,17 +45,43 @@ class Fixture:
         (self.profile / "cwd/not part of the snapshot").write_bytes(b"left out")
         self.lock.touch()
 
-    def run(self, command, *extra, profile=None, store=None, require=(APP,), **options):
-        arguments = [sys.executable, "-I", "-B", str(TOOL), command,
-                     "--profile", str(profile or self.profile)]
-        if command == "snapshot":
-            arguments += ["--store", str(store or self.store), "--lock", str(self.lock)]
-            if "--kind" not in extra:
-                arguments += ["--kind", "pre"]
-        for path in require:
-            arguments += ["--require", path]
-        return subprocess.run(arguments + list(extra), capture_output=True, text=True,
-                              timeout=30, **options)
+    def arguments(self, command, *extra, profile=None, store=None, require=(APP,)):
+        arguments = [command]
+        if command in ("check", "snapshot", "restore"):
+            arguments += ["--profile", str(profile or self.profile)]
+            for path in require:
+                arguments += ["--require", path]
+        if command != "check":
+            arguments += ["--store", str(store or self.store)]
+        if command in ("snapshot", "restore", "prune"):
+            arguments += ["--lock", str(self.lock)]
+        if command == "snapshot" and "--kind" not in extra:
+            arguments += ["--kind", "pre"]
+        return arguments + list(extra)
+
+    def run(self, command, *extra, profile=None, store=None, require=(APP,), tool=None,
+            **options):
+        arguments = self.arguments(command, *extra, profile=profile, store=store,
+                                   require=require)
+        return subprocess.run([sys.executable, "-I", "-B", str(tool or TOOL)] + arguments,
+                              capture_output=True, text=True, timeout=30, **options)
+
+    def names(self, kind=None):
+        found = sorted(path.name for path in self.store.iterdir() if NAME.fullmatch(path.name))
+        return [name for name in found if kind is None or name.split("-", 1)[1] == kind]
+
+    def plant(self, name, files):
+        """Write a snapshot folder by hand, as the documented format describes it."""
+        folder = self.store / name
+        (folder / "files").mkdir(parents=True)
+        lines = []
+        for relative in sorted(files):
+            path = folder / "files" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(files[relative])
+            lines.append(f"{hashlib.sha256(files[relative]).hexdigest()}  {relative}\n")
+        (folder / "SHA256SUMS").write_bytes("".join(lines).encode())
+        return name
 
     def snapshot(self, *extra, **options):
         result = self.run("snapshot", *extra, **options)
@@ -249,6 +280,255 @@ def test_lock():
         made.lock.unlink()
         made.lock.symlink_to(made.root / "another file")
         refused(made.run("snapshot"), "symbolic link")
+
+
+def load():
+    loader = importlib.machinery.SourceFileLoader("tacoshell_save_tool", str(TOOL))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def block_writes():
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+
+
+def succeeded(result):
+    assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+    return result
+
+
+def content(profile):
+    """What the snapshot contents of a profile hold."""
+    found = {}
+    for item in ("system/eka2l1/drives/c", "system/eka2l1/devices.yml", "cwd/config.yml"):
+        path = profile / item
+        for each in ([path] if path.is_file() else path.rglob("*")):
+            if each.is_file():
+                found[each.relative_to(profile).as_posix()] = each.read_bytes()
+    return found
+
+
+def change(made):
+    """Move the profile on: rewrite a save, drop a file, add others."""
+    (made.profile / APP / "progress.bin").write_bytes(b"authored progress, further on")
+    (made.profile / APP / "player made.dat").unlink()
+    (made.profile / APP / "new slot.dat").write_bytes(b"another authored save")
+    (made.profile / "cwd/config.yml").write_bytes(b"authored: changed config\n")
+
+
+def leftovers(profile):
+    return [path for path in profile.rglob("*") if ".restore-" in path.name]
+
+
+def flip(path):
+    data = path.read_bytes()
+    path.write_bytes(bytes([data[0] ^ 1]) + data[1:])  # same size, one byte differs
+
+
+def rewrite_manifest(folder, path):
+    manifest = folder / "SHA256SUMS"
+    first = manifest.read_bytes().split(b"\n")[0]
+    manifest.write_bytes(manifest.read_bytes() + first[:66] + path.encode() + b"\n")
+
+
+DAMAGE = (
+    ("one byte", lambda folder: flip(folder / "files" / APP / "progress.bin")),
+    ("removed file", lambda folder: (folder / "files" / APP / "progress.bin").unlink()),
+    ("added file", lambda folder: (folder / "files" / APP / "extra").write_bytes(b"x")),
+    ("link", lambda folder: (folder / "files" / APP / "extra").symlink_to("progress.bin")),
+    ("special file", lambda folder: os.mkfifo(folder / "files" / APP / "pipe")),
+    ("extra entry", lambda folder: (folder / "note").write_bytes(b"x")),
+    ("absolute path", lambda folder: rewrite_manifest(folder, "/cwd/config.yml")),
+    ("parent path", lambda folder: rewrite_manifest(folder, "../files/cwd/config.yml")),
+    ("no manifest", lambda folder: (folder / "SHA256SUMS").unlink()),
+)
+
+
+def test_verify_and_list():
+    with fixture() as made:
+        for store_exists in (False, True):
+            result = succeeded(made.run("verify"))
+            assert "no snapshots" in result.stdout, result.stdout
+            assert made.store.exists() == store_exists
+            succeeded(made.run("list"))
+            made.store.mkdir(exist_ok=True)
+        first, second = made.snapshot(), made.snapshot()
+        assert succeeded(made.run("verify")).stdout == f"{first} ok\n{second} ok\n"
+        assert succeeded(made.run("list")).stdout == (
+            f"{first} baseline ok\n{second} pre ok\n")
+        for unknown in ("29990101T000000000000Z-pre", "../" + first, ".partial-" + first):
+            result = made.run("verify", unknown)
+            assert result.returncode == 1, (unknown, result.stdout)
+    for label, damage in DAMAGE:
+        with fixture() as made:
+            good, bad = made.snapshot(), made.snapshot()
+            damage(made.store / bad)
+            for extra in ((), (bad,)):
+                result = made.run("verify", *extra)
+                assert result.returncode == 1, (label, result.stdout)
+                assert f"{bad} FAILED" in result.stdout, (label, result.stdout)
+            succeeded(made.run("verify", good))
+            assert f"{bad} pre FAILED" in succeeded(made.run("list")).stdout, label
+    with fixture() as made:
+        name = made.snapshot()
+        (made.store / name).rename(made.root / "elsewhere")
+        (made.store / name).symlink_to(made.root / "elsewhere")
+        assert made.run("verify").returncode == 1
+
+
+def test_restore_returns_the_snapshot():
+    with fixture() as made:
+        name = made.snapshot()
+        earlier = content(made.profile)
+        change(made)
+        later = content(made.profile)
+        result = succeeded(made.run("restore", name))
+        assert content(made.profile) == earlier, content(made.profile)
+        assert (made.profile / EMPTY_DIRECTORY).is_dir()
+        assert (made.profile / "cwd/not part of the snapshot").read_bytes() == b"left out"
+        assert not leftovers(made.profile)
+        [kept] = made.names("pre-restore")
+        assert kept in result.stdout, result.stdout
+        assert content(made.store / kept / "files") == later
+        succeeded(made.run("check"))
+
+
+def test_restore_over_a_damaged_profile():
+    cases = (
+        lambda profile: shutil.rmtree(profile / APP),
+        lambda profile: empty(profile / "cwd/config.yml"),
+        lambda profile: shutil.rmtree(profile / "system/eka2l1/drives"),
+    )
+    for damage in cases:
+        with fixture() as made:
+            name = made.snapshot()
+            earlier = content(made.profile)
+            damage(made.profile)
+            damaged = content(made.profile)
+            succeeded(made.run("restore", name))
+            assert content(made.profile) == earlier
+            [kept] = made.names("pre-restore")
+            assert content(made.store / kept / "files") == damaged
+            assert not leftovers(made.profile)
+    with fixture() as made:
+        name = made.snapshot()
+        earlier = content(made.profile)
+        shutil.rmtree(made.profile)
+        result = succeeded(made.run("restore", name))
+        assert "nothing to snapshot" in result.stdout, result.stdout
+        assert content(made.profile) == earlier and made.names() == [name]
+        assert made.profile.stat().st_mode & 0o077 == 0
+    with fixture() as made:
+        # A state taken on the way into a restore never becomes the baseline.
+        name = made.plant("20260101T000000000000Z-pre", CONTENT)
+        shutil.rmtree(made.profile / APP)
+        succeeded(made.run("restore", name))
+        assert not made.names("baseline") and len(made.names("pre-restore")) == 1
+
+
+def refused_restore(made, words, name, **options):
+    before, stored = listing(made.profile), made.names()
+    refused(made.run("restore", name, **options), words)
+    assert listing(made.profile) == before and made.names() == stored, words
+
+
+def test_restore_refused():
+    with fixture() as made:
+        name = made.snapshot()
+        change(made)
+        with made.lock.open("r+") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            refused_restore(made, "running", name)
+        for bad in ("../" + name, "latest", ".partial-" + name):
+            refused_restore(made, "not a snapshot name", bad)
+        absent = "29990101T000000000000Z-pre"
+        refused_restore(made, "did not verify", absent)
+        for missing, words in (("cwd/config.yml", "is missing"), (APP + "/", "is missing")):
+            partial = {path: data for path, data in CONTENT.items()
+                       if not path.startswith(missing)}
+            lacking = made.plant(f"2026010{len(made.names())}T000000000000Z-pre", partial)
+            succeeded(made.run("verify", lacking))
+            refused_restore(made, words, lacking)
+        flip(made.store / name / "files" / APP / "progress.bin")
+        refused_restore(made, "did not verify", name)
+    with fixture() as made:
+        name = made.snapshot()
+        change(made)
+        os.mkfifo(made.profile / APP / "pipe")  # the current state cannot be copied
+        before = sorted(leftovers(made.profile)), made.names()
+        refused(made.run("restore", name), "special file")
+        assert (sorted(leftovers(made.profile)), made.names()) == before
+    for linked in ("system/eka2l1", "cwd", ""):
+        with fixture() as made:
+            name = made.snapshot()
+            target = made.root / "content elsewhere"
+            (made.profile / linked).rename(target)
+            (made.profile / linked).symlink_to(target, target_is_directory=True)
+            before = listing(made.root)
+            refused(made.run("restore", name), "link")
+            assert listing(made.root) == before
+
+
+def test_blocked_write_leaves_no_snapshot():
+    with fixture() as made:
+        name = made.snapshot()
+        change(made)
+        refused_restore_options = dict(preexec_fn=block_writes)
+        refused_restore(made, "File too large", name, **refused_restore_options)
+        refused(made.run("snapshot", preexec_fn=block_writes), "File too large")
+        assert made.names() == [name]
+    with fixture() as made:
+        # A killed write leaves its partial folder behind, which nothing accepts.
+        name = made.snapshot()
+        partial = made.store / f".partial-{made.plant('29990101T000000000000Z-pre', CONTENT)}"
+        (made.store / "29990101T000000000000Z-pre").rename(partial)
+        assert succeeded(made.run("verify")).stdout == f"{name} ok\n"
+        refused_restore(made, "not a snapshot name", partial.name)
+
+
+def test_interrupted_swap_refuses_to_launch():
+    tool = load()
+    original = os.rename
+    interrupted = 0
+    for stop_at in range(1, 20):
+        with fixture() as made:
+            name = made.snapshot()
+            earlier = content(made.profile)
+            change(made)
+            later, before = content(made.profile), listing(made.profile)
+            seen = []
+
+            def failing(source, target, *args, **kwargs):
+                if ".restore-" in f"{source}{target}":
+                    seen.append(source)
+                    if len(seen) == stop_at:
+                        raise OSError("authored interruption")
+                return original(source, target, *args, **kwargs)
+
+            os.rename = failing
+            try:
+                with made.lock.open("r+") as lent:
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                        tool.run(made.arguments("restore", "--lock-fd", str(lent.fileno()),
+                                                name))
+            except OSError:
+                pass
+            else:
+                assert content(made.profile) == earlier
+                break
+            finally:
+                os.rename = original
+            interrupted += 1
+            [kept] = made.names("pre-restore")
+            assert content(made.store / kept / "files") == later
+            if listing(made.profile) != before:
+                refused(made.run("check"), "is missing")
+            succeeded(made.run("restore", name))
+            assert content(made.profile) == earlier
+    assert interrupted == 6, interrupted
 
 
 def main(tool):
