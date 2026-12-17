@@ -27,6 +27,24 @@ else
     blocked=$(git log --full-history -1 --format=%H "$revision" -- "$@")
 fi
 
+# A home directory in a tracked file names its owner. git grep exits 1 for no
+# match, and anything above that means the check did not look.
+home='/(Users|home)/[A-Za-z0-9._-]+/'
+found=0
+if [ "$mode" = --index ]; then
+    git grep --cached -qIE "$home" || found=$?
+else
+    git grep -qIE "$home" "$revision" || found=$?
+fi
+case $found in
+    0)
+        printf '%s\n' 'Public Git contains a home directory path.' >&2
+        exit 1
+        ;;
+    1) ;;
+    *) exit "$found" ;;
+esac
+
 if [ -n "$blocked" ]; then
     printf '%s\n' 'Public Git contains a reserved private path (.planning, .local or .gsd).' >&2
     exit 1

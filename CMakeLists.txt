@@ -32,6 +32,9 @@ if(BUILD_TESTING)
     add_test(NAME retroarch_check COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/retroarch_check.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/retroarch-check")
+    add_test(NAME public_tree COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/public_tree.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-public-tree.sh")
 endif()
 
 set(TACOSHELL_LIBRETRO_INCLUDE "" CACHE PATH "Directory containing the libretro.h used for the fixture adapter")

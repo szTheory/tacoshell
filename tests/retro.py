@@ -40,7 +40,8 @@ def main(library):
 
     @audio_type
     def audio(data, frames):
-        events.append(("audio", frames, data[0], data[1]))
+        silent = not any(data[:frames * 2])
+        events.append(("audio", frames, data[0], data[1], silent))
         return frames
 
     @poll_type
@@ -71,7 +72,7 @@ def main(library):
     core.retro_run()
     assert events[1:] == [
         ("poll",), ("input", 0, 1, 0, 8), ("video", 176, 208, 704, 0x152333, 0xe8ac32),
-        ("audio", 800, 4096, 4096)
+        ("audio", 800, 4096, 4096, False)
     ], events
     assert core.retro_get_memory_size(save_ram) == 8
     committed = c.string_at(core.retro_get_memory_data(save_ram), 8)
@@ -85,7 +86,7 @@ def main(library):
     c.memmove(core.retro_get_memory_data(save_ram), committed, len(committed))
     core.retro_run()
     assert events[-2:] == [
-        ("video", 176, 208, 704, 0x152333, 0xe8ac32), ("audio", 800, 0, 0)
+        ("video", 176, 208, 704, 0x152333, 0xe8ac32), ("audio", 800, 0, 0, True)
     ], events
     assert c.string_at(core.retro_get_memory_data(save_ram), 8) == committed
     core.retro_deinit()
