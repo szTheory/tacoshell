@@ -457,6 +457,138 @@ def test_after_play_copy_is_not_gated():
         refused(made.run("snapshot", "--kind", "post"), "link")
 
 
+def checked(made, profile=None):
+    return made.run("check", "--store", str(made.store), profile=profile)
+
+
+def delete_saves(profile, directory=False):
+    """What the game's own menu leaves after the last save is deleted."""
+    shutil.rmtree(profile / APP)
+    if not directory:
+        (profile / APP).mkdir()
+
+
+def played_and_deleted(made, directory=False, ended=("--clean-exit",)):
+    """One session in which the last save goes. Returns the copy made before it."""
+    before = made.snapshot()
+    delete_saves(made.profile, directory)
+    succeeded(made.run("snapshot", "--kind", "post", *ended))
+    return before
+
+
+def test_deleted_last_save_still_starts():
+    for directory, words in ((False, "is empty"), (True, "is missing")):
+        with fixture() as made:
+            before = made.snapshot()
+            delete_saves(made.profile, directory)
+            result = succeeded(made.run("snapshot", "--kind", "post", "--clean-exit"))
+            assert not any("next launch" in line for line in warned(result)), result.stderr
+            assert (made.store / f"{before}.keep").exists(), result.stderr
+            refused(made.run("check"), words)  # without the store there is no evidence
+            succeeded(checked(made))
+            # Later launches: quit normally, crash, or be killed without an after-play copy.
+            for ended in (("--clean-exit",), (), None):
+                succeeded(made.run("snapshot"))
+                if ended is not None:
+                    succeeded(made.run("snapshot", "--kind", "post", *ended))
+                succeeded(checked(made))
+            succeeded(made.run("snapshot", "--kind", "drift", "--tag", "0123456789ab"))
+            succeeded(checked(made))
+            for day in range(1, 15):
+                made.plant(f"200001{day:02d}T120000000000Z-pre", CONTENT)
+            succeeded(made.run("prune"))
+            assert (made.store / before).exists()
+            # Once saves exist again the normal rule applies.
+            (made.profile / APP).mkdir(exist_ok=True)
+            (made.profile / APP / "progress.bin").write_bytes(b"a new campaign")
+            succeeded(made.run("snapshot", "--kind", "post", "--clean-exit"))
+            delete_saves(made.profile, directory)
+            refused(checked(made), words)
+            refused(made.run("snapshot"), words)
+    with fixture() as made:
+        # Restore still brings the earlier save back, and the rule is strict again.
+        before = played_and_deleted(made)
+        succeeded(made.run("restore", before))
+        assert (made.profile / APP / "progress.bin").read_bytes() == b"authored progress"
+        succeeded(checked(made))
+        delete_saves(made.profile)
+        refused(checked(made), "is empty")
+
+
+def test_emptied_any_other_way_is_refused():
+    def marker(made):
+        [found] = made.store.glob("*.emptied")
+        return found
+
+    def relink(made):
+        path = marker(made)
+        path.unlink()
+        path.symlink_to(made.lock)
+
+    def redirectory(made):
+        path = marker(made)
+        path.unlink()
+        path.mkdir()
+
+    def damage_copy(made):
+        snapshot = made.store / marker(made).name[:-len(".emptied")]
+        flip(snapshot / "files/cwd/config.yml")
+
+    def fresh(made):
+        (made.profile / "system/eka2l1/drives/c/System/Data/settings.ini").write_bytes(b"new")
+
+    def newer(made):
+        made.plant("29990101T000000000000Z-pre", CONTENT)
+
+    with fixture() as made:  # before launch, with history
+        made.snapshot()
+        delete_saves(made.profile)
+        refused(checked(made), "is empty")
+        refused(made.run("snapshot"), "is empty")
+    with fixture() as made:  # the game crashed or returned non-zero
+        played_and_deleted(made, ended=())
+        refused(checked(made), "is empty")
+        refused(made.run("snapshot"), "is empty")
+    for block in ("link", "full"):  # the after-play copy failed
+        with fixture() as made:
+            made.snapshot()
+            delete_saves(made.profile)
+            options = {}
+            if block == "link":
+                (made.profile / "system/eka2l1/drives/c/link").symlink_to("System")
+            else:
+                options["preexec_fn"] = block_writes
+            assert made.run("snapshot", "--kind", "post", "--clean-exit",
+                            **options).returncode == 1
+            (made.profile / "system/eka2l1/drives/c/link").unlink(missing_ok=True)
+            refused(checked(made), "is empty")
+    for spoil in (lambda made: marker(made).unlink(), relink, redirectory, damage_copy,
+                  fresh, newer):
+        with fixture() as made:
+            played_and_deleted(made)
+            succeeded(checked(made))
+            spoil(made)
+            refused(checked(made), "is empty")
+    with fixture() as made:  # a lost profile
+        played_and_deleted(made)
+        shutil.rmtree(made.profile)
+        refused(checked(made), "is missing")
+    with fixture() as made:  # something else was damaged in the same session
+        made.snapshot()
+        delete_saves(made.profile)
+        config = made.profile / "cwd/config.yml"
+        held = config.read_bytes()
+        empty(config)
+        succeeded(made.run("snapshot", "--kind", "post", "--clean-exit"))
+        config.write_bytes(held)
+        refused(checked(made), "is empty")
+    with fixture() as made:
+        for kind in ("pre", "drift"):
+            refused(made.run("snapshot", "--kind", kind, "--clean-exit",
+                             *(("--tag", "0123456789ab") if kind == "drift" else ())),
+                    "--clean-exit")
+
+
 def test_killed_run_leftovers_are_removed():
     with fixture() as made:
         made.plant("29990101T000000000000Z-pre", CONTENT)

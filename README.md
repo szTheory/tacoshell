@@ -76,7 +76,7 @@ needs Python 3.9 or newer and no other packages. A snapshot holds guest C:
 ```sh
 tool=tools/tacoshell-save
 save="system/eka2l1/drives/c/System/Apps/<app>"
-$tool check    --profile P --require "$save"
+$tool check    --profile P --store S --require "$save"
 $tool snapshot --profile P --store S --lock L --require "$save" --kind pre
 $tool list     --store S
 $tool verify   --store S [NAME]
@@ -94,6 +94,21 @@ configuration is recorded, and prints a `warning:` line if the next check would
 refuse the profile. It still refuses links. `snapshot`, `restore` and `prune` take the lock file
 `L`, so they refuse to run while the game holds it (`--lock-fd` lends them a
 lock the caller already holds).
+
+### Deleting the last save
+
+A player can delete the last save from the game's own menu, and the game must
+still start afterwards. Pass `--clean-exit` with `--kind post` when the game
+ended normally. If a `--require` directory then holds no files and the rest of
+the profile is complete, an empty `S/NAME.emptied` file records it. `check` and
+`snapshot` accept the missing or empty directory only while the newest snapshot
+in `S` has that record, verifies and matches the profile's content exactly. The
+record carries over later sessions that leave the directory empty. Once saves
+exist again the normal rule applies. Everything else is refused as before: a
+directory emptied before launch, by a session that did not end normally or
+whose after-play copy failed, a changed or lost profile, and `check` without
+`--store`. The copy made before the deletion is marked kept by the
+[shrunk-save rule](#shrunk-save-warning).
 
 ### Restore
 

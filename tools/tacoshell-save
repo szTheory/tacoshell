@@ -3,6 +3,9 @@
 
 A snapshot is STORE/NAME/files/RELATIVE-PATH beside STORE/NAME/SHA256SUMS, so
 running "sha256sum -c ../SHA256SUMS" inside files/ checks it without this tool.
+
+An empty STORE/NAME.emptied records that play left a --require path with no
+files, so that the profile exactly as copied in NAME still passes the check.
 """
 
 import argparse
@@ -34,6 +37,10 @@ Entry = namedtuple("Entry", "name kind date content kept")
 
 class SaveError(Exception):
     pass
+
+
+class Absent(SaveError):
+    """A path is missing or holds nothing."""
 
 
 class Parser(argparse.ArgumentParser):
@@ -84,11 +91,13 @@ def require_content(profile, relative):
         try:
             mode = path.lstat().st_mode
         except (FileNotFoundError, NotADirectoryError):
-            raise SaveError(f"{path} is missing") from None
+            raise Absent(f"{path} is missing") from None
         if stat.S_ISLNK(mode):
             raise SaveError(f"{path} is a link")
     _, files = walk(path)
-    if not files or (stat.S_ISREG(mode) and path.stat().st_size == 0):
+    if not files:
+        raise Absent(f"{path} is empty")
+    if stat.S_ISREG(mode) and path.stat().st_size == 0:
         raise SaveError(f"{path} is empty")
 
 
@@ -101,10 +110,55 @@ def check_required(required):
             raise SaveError(f"--require {name!r} is not a path inside the snapshot contents")
 
 
-def check(profile, required):
+def empty_paths(sums, required):
+    """The required paths under which a snapshot's file list holds nothing."""
+    return [path for path in required
+            if not any(Path(path) == Path(name) or Path(path) in Path(name).parents
+                       for name in sums)]
+
+
+def current_digests(profile):
+    sums = {}
+    for item in CONTENT:
+        for path in walk(profile / item)[1]:
+            sums[path.relative_to(profile).as_posix()] = digest(path)
+    return sums
+
+
+def is_marked(store, name):
+    try:
+        return stat.S_ISREG((store / f"{name}.emptied").lstat().st_mode)
+    except OSError:
+        return False
+
+
+def emptied_by_play(profile, store, path):
+    """Whether the newest snapshot shows that play left path with no files, and the
+    profile is still exactly what it copied. Any doubt means no.
+    """
+    try:
+        names = snapshot_names(store)
+        if not names or not is_marked(store, names[-1]):
+            return False
+        sums = verify(store / names[-1])
+        return bool(empty_paths(sums, [path])) and current_digests(profile) == sums
+    except (SaveError, OSError):
+        return False
+
+
+def check(profile, required, store=None):
+    """Refuse a damaged profile. A required path may hold nothing only if the
+    store shows that play left it so; without a store it never may.
+    """
     check_required(required)
-    for relative in (*CONTENT, *required):
+    for relative in CONTENT:
         require_content(profile, relative)
+    for relative in required:
+        try:
+            require_content(profile, relative)
+        except Absent:
+            if store is None or not emptied_by_play(profile, store, relative):
+                raise
 
 
 def hold(lock_path, inherited):
@@ -230,6 +284,40 @@ def next_name(store, kind, tag=None):
     return f"{now.strftime(STAMP)}-{kind}"
 
 
+def mark(store, suffixed):
+    """Create an empty marker file in the store."""
+    descriptor = os.open(store / suffixed, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    sync_directory(store)
+
+
+def records_emptied(profile, store, sums, required, kind, clean_exit):
+    """Whether the snapshot about to be named shows a save directory that play emptied.
+
+    Before play, check() has already accepted it. After play, the rest of the
+    profile must pass too, and either the game ended normally or every empty path
+    was already recorded as empty when it started.
+    """
+    empty = empty_paths(sums, required)
+    if not empty:
+        return False
+    if kind != "post":
+        return True
+    try:
+        for item in CONTENT:
+            require_content(profile, item)
+        if clean_exit:
+            return True
+        names = snapshot_names(store)
+        return (bool(names) and is_marked(store, names[-1])
+                and set(empty) <= set(empty_paths(verify(store / names[-1]), required)))
+    except (SaveError, OSError):
+        return False
+
+
 def keep_shrunk(store, partial, sums, required):
     """Compare the saves with the newest earlier snapshot that verifies.
 
@@ -250,18 +338,12 @@ def keep_shrunk(store, partial, sums, required):
                     < (store / previous / "files" / name).stat().st_size):
                 shrunk.append(name)
         if shrunk:
-            descriptor = os.open(store / f"{previous}.keep",
-                                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            sync_directory(store)
+            mark(store, f"{previous}.keep")
         return previous, shrunk
     return None, []
 
 
-def snapshot(profile, store, kind, required, tag=None):
+def snapshot(profile, store, kind, required, tag=None, clean_exit=False):
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     name = next_name(store, kind, tag)
     partial = store / f".partial-{name}"
@@ -277,7 +359,12 @@ def snapshot(profile, store, kind, required, tag=None):
         if not verifies(partial):
             raise SaveError("the snapshot did not verify after writing")
         previous, shrunk = keep_shrunk(store, partial, sums, required)
+        # A restore's own snapshot records the state it replaces, never a session.
+        emptied = kind != "pre-restore" and records_emptied(
+            profile, store, sums, required, kind, clean_exit)
         partial.rename(store / name)
+        if emptied:
+            mark(store, f"{name}.emptied")
     finally:
         shutil.rmtree(partial, ignore_errors=True)
     # The lock is held, so any other partial folder is from a killed run.
@@ -333,9 +420,14 @@ def expired(store):
     return [entry for entry in entries if entry.name not in keep]
 
 
+def remove_snapshot(store, name):
+    (store / f"{name}.emptied").unlink(missing_ok=True)
+    shutil.rmtree(store / name)
+
+
 def prune(store):
     for entry in expired(store):
-        shutil.rmtree(store / entry.name)
+        remove_snapshot(store, entry.name)
         print(f"removed {entry.name}")
     if present(store):
         sync_directory(store)
@@ -346,7 +438,7 @@ def prune_pre_restore(store):
     try:
         for entry in expired(store):
             if entry.kind == "pre-restore":
-                shutil.rmtree(store / entry.name)
+                remove_snapshot(store, entry.name)
         sync_directory(store)
     except OSError as error:
         print(f"warning: could not remove an old pre-restore snapshot: {error}",
@@ -507,6 +599,9 @@ def run(arguments):
         subs[command].add_argument("--lock", required=True, type=Path)
         subs[command].add_argument("--lock-fd", type=int)
     subs["snapshot"].add_argument("--kind", required=True, choices=("pre", "post", "drift"))
+    subs["check"].add_argument("--store", type=Path)
+    subs["snapshot"].add_argument("--clean-exit", action="store_true",
+                                  help="with --kind post: the game ended normally")
     subs["snapshot"].add_argument("--tag", help="12 hex digits, with --kind drift")
     subs["verify"].add_argument("name", nargs="?", metavar="NAME")
     subs["restore"].add_argument("name", metavar="NAME")
@@ -524,7 +619,7 @@ def run(arguments):
         return
     profile = args.profile.absolute()
     if args.command == "check":
-        check(profile, args.require)
+        check(profile, args.require, args.store and args.store.absolute())
         return
     real_profile, real_store = profile.resolve(), args.store.resolve()
     if real_store.is_relative_to(real_profile) or real_profile.is_relative_to(real_store):
@@ -539,15 +634,17 @@ def run(arguments):
             raise SaveError("--kind drift needs --tag with 12 hex digits")
     elif args.tag is not None:
         raise SaveError("--tag is only for --kind drift")
+    if args.clean_exit and args.kind != "post":
+        raise SaveError("--clean-exit is only for --kind post")
     # After play, copy whatever is there: a damaged state is the one to record.
     if args.kind != "post":
-        check(profile, args.require)
+        check(profile, args.require, store)
     else:
         check_required(args.require)
-    name = snapshot(profile, store, args.kind, args.require, args.tag)
+    name = snapshot(profile, store, args.kind, args.require, args.tag, args.clean_exit)
     if args.kind == "post":
         try:
-            check(profile, args.require)
+            check(profile, args.require, store)
         except (SaveError, OSError) as error:
             reason = " ".join(str(error).splitlines())
             print(f"warning: the profile would be refused at the next launch: {reason}",
