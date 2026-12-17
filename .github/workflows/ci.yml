@@ -1,0 +1,81 @@
+name: CI
+
+# Pull requests are gated on Linux only. macOS runs from platforms.yml.
+# Branch protection should require exactly one check: the `ci` job.
+
+on:
+  push:
+    branches: [main]
+    tags: ["*"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  private-paths:
+    name: Private-path history guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: tools/check-public-tree.sh --history HEAD
+
+  linux:
+    name: Build and tests (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Fetch pinned libretro interface
+        run: |
+          mkdir -p "$RUNNER_TEMP/tacoshell-libretro"
+          cd "$RUNNER_TEMP/tacoshell-libretro"
+          curl --fail --silent --show-error --location --max-time 30 \
+            https://raw.githubusercontent.com/libretro/RetroArch/69a4f0ea1e8aaf442ae4858f2e7f2b31a1776576/libretro-common/include/libretro.h \
+            --output libretro.h
+          echo 'bd3398d29c3763d18617087020ff56b5450a48a63123403a4b674f8e79947acb  libretro.h' | sha256sum --check
+      - run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DTACOSHELL_LIBRETRO_INCLUDE="$RUNNER_TEMP/tacoshell-libretro"
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --no-tests=error --output-on-failure
+      - run: |
+          cmake --install build --prefix out
+          python3 tests/diagnostic.py out/bin/tacoshell-diagnostic
+          python3 tests/launcher.py out/bin/tacoshell-launch
+
+  retroarch:
+    name: Fixture in pinned RetroArch (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build the host image and check the fixture
+        run: tools/retroarch-check
+      - name: Measure pacing (reported, not asserted)
+        run: tools/retroarch-check --measure-pacing
+      - name: Prove the check can fail
+        run: tools/retroarch-check --self-test
+
+  ci:
+    if: always()
+    needs: [private-paths, linux, retroarch]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          test -n "$RESULTS"
+          for result in $RESULTS; do test "$result" = success; done
