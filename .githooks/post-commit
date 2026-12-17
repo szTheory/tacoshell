@@ -1,0 +1,9 @@
+#!/bin/sh
+# Save private planning where a maintainer has it. Never undoes the commit.
+helper=.planning/bootstrap/save-planning.sh
+[ -f "$helper" ] || exit 0
+head=$(git rev-parse --short HEAD)
+# Hooks export variables that would point Git back at this repository.
+unset $(git rev-parse --local-env-vars)
+sh "$helper" "Save planning alongside public $head" ||
+    printf '%s\n' 'Planning was not saved; run the planning helper.' >&2

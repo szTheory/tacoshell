@@ -33,7 +33,7 @@ fi
 home='/(Users|home)/[A-Za-z0-9._-]+'
 if [ "$mode" = --index ]; then
     status=0
-    text=$(git grep --cached -hIE "$home") || status=$?
+    text=$(git grep --cached -hI -e '') || status=$?
     [ "$status" -le 1 ] || exit "$status"
 else
     text=$(git log --root --diff-merges=separate --text --patch --format=%B "$revision" --)
@@ -43,6 +43,17 @@ named=$(printf '%s\n' "$text" | LC_ALL=C grep -aoE "$home" |
 if [ -n "$named" ]; then
     printf '%s\n' 'Public Git contains a home directory path.' >&2
     exit 1
+fi
+
+# Words only this maintainer can know are private, such as titles they own.
+# The list is ignored by Git, so CI and other contributors skip this.
+if [ -f .local/private-terms ]; then
+    terms=$(grep -v '^[[:space:]]*$' .local/private-terms || true)
+    if [ -n "$terms" ] &&
+       printf '%s\n' "$text" | grep -aiF -e "$terms" >/dev/null; then
+        printf '%s\n' 'Public Git contains a word from .local/private-terms.' >&2
+        exit 1
+    fi
 fi
 
 if [ -n "$blocked" ]; then

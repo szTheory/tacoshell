@@ -66,6 +66,14 @@ def main(guard):
         assert check(repo, "--index") == 0
         assert check(repo, "--history", "HEAD") == 0
 
+        repo = new("terms")
+        Path(repo, ".local").mkdir()
+        Path(repo, ".local", "private-terms").write_text("\nSecret Title\n")
+        assert check(repo, "--index") == 0
+        commit(repo, "notes", "played secret title today\n")
+        assert check(repo, "--index") == 1
+        assert check(repo, "--history", "HEAD") == 1
+
         source = new("full")
         commit(source, "second", "clean\n")
         shallow = os.path.join(work, "shallow")
