@@ -66,3 +66,9 @@ the committed profile. A failed or interrupted attempt leaves the previous
 commit available. This is host-process recovery with a trusted runtime.
 The automated checks use an authored stand-in. Actual EKA2L1 game launch,
 guest save behavior and Steam Deck compatibility still require qualification.
+
+## License
+
+TacoShell's own code and documentation are licensed under the
+[Apache License 2.0](LICENSE). Emulator cores, frontends and other third-party
+components are not part of this repository and keep their own licenses.

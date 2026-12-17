@@ -11,6 +11,7 @@ add_executable(tacoshell-diagnostic src/diagnostic.c)
 target_link_libraries(tacoshell-diagnostic PRIVATE tacoshell_session)
 install(TARGETS tacoshell-diagnostic RUNTIME DESTINATION bin)
 install(PROGRAMS tools/tacoshell-launch DESTINATION bin)
+install(FILES LICENSE DESTINATION share/doc/tacoshell)
 
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(tacoshell_session PRIVATE -Wall -Wextra -Wpedantic -Werror)
