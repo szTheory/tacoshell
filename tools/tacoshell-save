@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Check a guest profile and keep verified, hand-readable snapshots of its saves.
+
+A snapshot is STORE/NAME/files/RELATIVE-PATH beside STORE/NAME/SHA256SUMS, so
+running "sha256sum -c ../SHA256SUMS" inside files/ checks it without this tool.
+
+An empty STORE/NAME.emptied records that play left a --require path with no
+files, so that the profile exactly as copied in NAME still passes the check.
+"""
+
+import argparse
+from collections import namedtuple
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+
+# Guest C:, the device list and the emulator configuration.
+CONTENT = ("system/eka2l1/drives/c", "system/eka2l1/devices.yml", "cwd/config.yml")
+STAMP = "%Y%m%dT%H%M%S%fZ"
+NAME = re.compile(r"(\d{8}T\d{12}Z)-(baseline|pre|post|drift-[a-f0-9]{12}|pre-restore)")
+TAG = re.compile(r"[a-f0-9]{12}")
+# Retention. Baseline, drift and kept snapshots are never pruned.
+AUTOMATIC = ("pre", "post")
+NEWEST_KEPT = 10  # newest automatic snapshots
+DAYS_KEPT = 7  # newest automatic snapshot of each recent local day played
+CONTENTS_KEPT = 10  # newest automatic snapshot of each recent distinct state
+PRE_RESTORE_KEPT = 10
+# date is the local date; content is the SHA256SUMS body.
+Entry = namedtuple("Entry", "name kind date content kept")
+
+
+class SaveError(Exception):
+    pass
+
+
+class Absent(SaveError):
+    """A path is missing or holds nothing."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise SaveError(message)
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def stop(error):
+    raise error
+
+
+def walk(root):
+    """Return the directories and files under a real file or directory.
+
+    Anything else, including a link, is refused, as is a listing that fails.
+    """
+    def kind(path):
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            raise SaveError(f"{path} is a link")
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise SaveError(f"{path} is a special file")
+        return stat.S_ISDIR(mode)
+
+    if not kind(root):
+        return [], [root]
+    directories, files = [root], []
+    for directory, dirs, names in os.walk(root, onerror=stop):
+        for name in dirs + names:
+            path = Path(directory) / name
+            (directories if kind(path) else files).append(path)
+    return directories, files
+
+
+def require_content(profile, relative):
+    path = profile
+    for part in (None, *Path(relative).parts):
+        if part is not None:
+            path = path / part
+        try:
+            mode = path.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            raise Absent(f"{path} is missing") from None
+        if stat.S_ISLNK(mode):
+            raise SaveError(f"{path} is a link")
+    _, files = walk(path)
+    if not files:
+        raise Absent(f"{path} is empty")
+    if stat.S_ISREG(mode) and path.stat().st_size == 0:
+        raise SaveError(f"{path} is empty")
+
+
+def check_required(required):
+    for name in required:
+        path = Path(name)
+        if (path.is_absolute() or ".." in path.parts
+                or not any(path == Path(item) or Path(item) in path.parents
+                           for item in CONTENT)):
+            raise SaveError(f"--require {name!r} is not a path inside the snapshot contents")
+
+
+def empty_paths(sums, required):
+    """The required paths under which a snapshot's file list holds nothing."""
+    return [path for path in required
+            if not any(Path(path) == Path(name) or Path(path) in Path(name).parents
+                       for name in sums)]
+
+
+def current_digests(profile):
+    sums = {}
+    for item in CONTENT:
+        for path in walk(profile / item)[1]:
+            sums[path.relative_to(profile).as_posix()] = digest(path)
+    return sums
+
+
+def is_marked(store, name):
+    try:
+        return stat.S_ISREG((store / f"{name}.emptied").lstat().st_mode)
+    except OSError:
+        return False
+
+
+def emptied_by_play(profile, store, path):
+    """Whether the newest snapshot shows that play left path with no files, and the
+    profile is still exactly what it copied. Any doubt means no.
+    """
+    try:
+        names = snapshot_names(store)
+        if not names or not is_marked(store, names[-1]):
+            return False
+        sums = verify(store / names[-1])
+        return bool(empty_paths(sums, [path])) and current_digests(profile) == sums
+    except (SaveError, OSError):
+        return False
+
+
+def check(profile, required, store=None):
+    """Refuse a damaged profile. A required path may hold nothing only if the
+    store shows that play left it so; without a store it never may.
+    """
+    check_required(required)
+    for relative in CONTENT:
+        require_content(profile, relative)
+    for relative in required:
+        try:
+            require_content(profile, relative)
+        except Absent:
+            if store is None or not emptied_by_play(profile, store, relative):
+                raise
+
+
+def hold(lock_path, inherited):
+    """Take the game lock. It is released only when every holder closes it."""
+    descriptor = inherited
+    if descriptor is None:
+        descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    if not os.path.samestat(os.fstat(descriptor), os.lstat(lock_path)):
+        raise SaveError("lock descriptor does not match the lock file")
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SaveError("the game is running; quit it and try again") from None
+
+
+def manifest(sums):
+    """Format a SHA256SUMS body from a mapping of relative path to digest."""
+    text = "".join(f"{sums[name]}  {name}\n" for name in sorted(sums))
+    return text.encode("utf-8", "surrogateescape")
+
+
+def verify(snapshot):
+    """Return the listed digests if files/ holds exactly what SHA256SUMS lists."""
+    if not stat.S_ISDIR(snapshot.lstat().st_mode):
+        raise SaveError(f"{snapshot} is not a directory")
+    if sorted(os.listdir(snapshot)) != ["SHA256SUMS", "files"]:
+        raise SaveError(f"{snapshot} does not hold exactly files/ and SHA256SUMS")
+    listed, files_root = snapshot / "SHA256SUMS", snapshot / "files"
+    if walk(listed) != ([], [listed]) or not stat.S_ISDIR(files_root.lstat().st_mode):
+        raise SaveError(f"{snapshot} does not hold a file list and a files directory")
+    body = listed.read_bytes()
+    sums = {}
+    for line in body.decode("utf-8", "surrogateescape").split("\n")[:-1]:
+        checksum, separator, name = line.partition("  ")
+        path = Path(name)
+        if not separator or not name or path.is_absolute() or ".." in path.parts or "\\" in name:
+            raise SaveError(f"{listed} holds an unsupported line")
+        sums[name] = checksum
+    if body != manifest(sums):
+        raise SaveError(f"{listed} is not in the expected form")
+    _, files = walk(files_root)
+    if {path.relative_to(files_root).as_posix() for path in files} != set(sums):
+        raise SaveError(f"{snapshot} does not hold exactly the listed files")
+    if any(digest(files_root / name) != sums[name] for name in sums):  # mutation-site: digest
+        raise SaveError(f"{snapshot} holds a changed file")
+    return sums
+
+
+def verifies(snapshot):
+    try:
+        verify(snapshot)
+    except (SaveError, OSError):
+        return False
+    return True
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def write_synced(path, chunks):
+    checksum = hashlib.sha256()
+    with path.open("xb") as stream:
+        for chunk in chunks:
+            checksum.update(chunk)
+            stream.write(chunk)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return checksum.hexdigest()
+
+
+def present(path):
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def copy_file(source, target):
+    with source.open("rb") as stream:
+        return write_synced(target, iter(lambda: stream.read(1024 * 1024), b""))
+
+
+def copy_contents(profile, files_root):
+    """Copy whichever content items exist and return their digests."""
+    sums = {}
+    for item in CONTENT:
+        if not present(profile / item):
+            continue
+        directories, files = walk(profile / item)
+        for directory in directories:
+            (files_root / directory.relative_to(profile)).mkdir(parents=True, exist_ok=True)
+        for source in files:
+            relative = source.relative_to(profile).as_posix()
+            if "\n" in relative or "\\" in relative:
+                raise SaveError(f"unsupported file name {relative!r}")
+            target = files_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            sums[relative] = copy_file(source, target)
+    return sums
+
+
+def next_name(store, kind, tag=None):
+    matches = [NAME.fullmatch(path.name) for path in store.iterdir()]
+    stamps = [match[1] for match in matches if match]
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if stamps:
+        now = max(now, datetime.strptime(max(stamps), STAMP) + timedelta(microseconds=1))
+    # These kinds skip the profile check, so they are never the baseline.
+    if kind not in ("post", "pre-restore") and not any(
+            match and match[2] == "baseline" and verifies(store / match[0])
+            for match in matches):
+        kind = "baseline"
+    if kind == "drift":
+        seen = any(match and match[2] == f"drift-{tag}" and verifies(store / match[0])
+                   for match in matches)
+        kind = "pre" if seen else f"drift-{tag}"
+    return f"{now.strftime(STAMP)}-{kind}"
+
+
+def mark(store, suffixed):
+    """Create an empty marker file in the store."""
+    descriptor = os.open(store / suffixed, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    sync_directory(store)
+
+
+def records_emptied(profile, store, sums, required, kind, clean_exit):
+    """Whether the snapshot about to be named shows a save directory that play emptied.
+
+    Before play, check() has already accepted it. After play, the rest of the
+    profile must pass too, and either the game ended normally or every empty path
+    was already recorded as empty when it started.
+    """
+    empty = empty_paths(sums, required)
+    if not empty:
+        return False
+    if kind != "post":
+        return True
+    try:
+        for item in CONTENT:
+            require_content(profile, item)
+        if clean_exit:
+            return True
+        names = snapshot_names(store)
+        return (bool(names) and is_marked(store, names[-1])
+                and set(empty) <= set(empty_paths(verify(store / names[-1]), required)))
+    except (SaveError, OSError):
+        return False
+
+
+def keep_shrunk(store, partial, sums, required):
+    """Compare the saves with the newest earlier snapshot that verifies.
+
+    If a file under a required path is smaller or gone, mark that snapshot to
+    be kept and return its name and the paths.
+    """
+    required = [Path(name) for name in required]
+    for previous in reversed(snapshot_names(store)) if required else ():
+        try:
+            earlier = verify(store / previous)
+        except (SaveError, OSError):
+            continue
+        shrunk = []
+        for name in sorted(earlier):
+            path = Path(name)
+            if any(path == item or item in path.parents for item in required) and (
+                    name not in sums or (partial / "files" / name).stat().st_size
+                    < (store / previous / "files" / name).stat().st_size):
+                shrunk.append(name)
+        if shrunk:
+            mark(store, f"{previous}.keep")
+        return previous, shrunk
+    return None, []
+
+
+def snapshot(profile, store, kind, required, tag=None, clean_exit=False):
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = next_name(store, kind, tag)
+    partial = store / f".partial-{name}"
+    shutil.rmtree(partial, ignore_errors=True)  # left by a killed run
+    partial.mkdir()
+    try:
+        files_root = partial / "files"
+        files_root.mkdir()
+        sums = copy_contents(profile, files_root)
+        write_synced(partial / "SHA256SUMS", [manifest(sums)])
+        for directory in walk(partial)[0]:
+            sync_directory(directory)
+        if not verifies(partial):
+            raise SaveError("the snapshot did not verify after writing")
+        previous, shrunk = keep_shrunk(store, partial, sums, required)
+        # A restore's own snapshot records the state it replaces, never a session.
+        emptied = kind != "pre-restore" and records_emptied(
+            profile, store, sums, required, kind, clean_exit)
+        partial.rename(store / name)
+        if emptied:
+            mark(store, f"{name}.emptied")
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+    # The lock is held, so any other partial folder is from a killed run.
+    for leftover in store.glob(".partial-*"):
+        shutil.rmtree(leftover, ignore_errors=True)
+    sync_directory(store)
+    for path in shrunk:
+        print(f"warning: {path} is smaller or missing than in snapshot {previous}; "
+              "that snapshot is kept, nothing was restored", file=sys.stderr)
+    return name
+
+
+def retained(entries):
+    """Which of these verified snapshots the retention rule keeps."""
+    newest = sorted((Entry(*entry) for entry in entries),
+                    key=lambda entry: entry.name, reverse=True)
+    keep = {entry.name for entry in newest
+            if entry.kept or entry.kind == "baseline" or entry.kind.startswith("drift-")}
+    keep.update([entry.name for entry in newest
+                 if entry.kind == "pre-restore"][:PRE_RESTORE_KEPT])
+    automatic = [entry for entry in newest if entry.kind in AUTOMATIC]
+    keep.update(entry.name for entry in automatic[:NEWEST_KEPT])
+    days, contents = {}, {}
+    for entry in automatic:
+        days.setdefault(entry.date, entry.name)
+        contents.setdefault(entry.content, entry.name)
+    keep.update(days[day] for day in sorted(days, reverse=True)[:DAYS_KEPT])
+    keep.update(list(contents.values())[:CONTENTS_KEPT])
+    return keep
+
+
+def local_date(stamp):
+    return datetime.strptime(stamp, STAMP).replace(tzinfo=timezone.utc).astimezone().date()
+
+
+def is_kept(store, name):
+    return os.path.lexists(store / f"{name}.keep")
+
+
+def expired(store):
+    """Verified snapshots the retention rule no longer keeps, oldest first.
+
+    A folder that does not verify counts toward no limit and is left alone.
+    """
+    entries = []
+    for name in snapshot_names(store):
+        if not verifies(store / name):
+            continue
+        stamp, kind = NAME.fullmatch(name).groups()
+        entries.append(Entry(name, kind, local_date(stamp),
+                             (store / name / "SHA256SUMS").read_bytes(), is_kept(store, name)))
+    keep = retained(entries)
+    return [entry for entry in entries if entry.name not in keep]
+
+
+def remove_snapshot(store, name):
+    (store / f"{name}.emptied").unlink(missing_ok=True)
+    shutil.rmtree(store / name)
+
+
+def prune(store):
+    for entry in expired(store):
+        remove_snapshot(store, entry.name)
+        print(f"removed {entry.name}")
+    if present(store):
+        sync_directory(store)
+
+
+def prune_pre_restore(store):
+    """Restore's share of pruning. A failure here never fails the restore."""
+    try:
+        for entry in expired(store):
+            if entry.kind == "pre-restore":
+                remove_snapshot(store, entry.name)
+        sync_directory(store)
+    except OSError as error:
+        print(f"warning: could not remove an old pre-restore snapshot: {error}",
+              file=sys.stderr)
+
+
+def make_directory(path, made):
+    """Create path and its missing parents with mode 0700, recording each one."""
+    if not present(path):
+        make_directory(path.parent, made)
+        path.mkdir(mode=0o700)
+        made.append(path)
+
+
+def refuse_linked_parents(profile):
+    for item in CONTENT:
+        path = profile
+        for part in (None, *Path(item).parts[:-1]):
+            if part is not None:
+                path = path / part
+            if not present(path):
+                break
+            if not stat.S_ISDIR(path.lstat().st_mode):
+                raise SaveError(f"{path} is a link or not a directory")
+
+
+def remove(path):
+    if stat.S_ISDIR(path.lstat().st_mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def stage(files_root, sums, target, item, made):
+    """Copy one item of a snapshot to target and check the copy against the list."""
+    make_directory(target.parent, made)
+    source = files_root / item
+    directories, files = walk(source)
+    for directory in directories:
+        (target / directory.relative_to(source)).mkdir(mode=0o700)
+    for path in files:
+        relative = path.relative_to(source)
+        if copy_file(path, target / relative) != sums[(Path(item) / relative).as_posix()]:
+            raise SaveError(f"{target} does not match the snapshot")
+    for directory in directories:
+        sync_directory(target / directory.relative_to(source))
+
+
+def restore(profile, store, name, required):
+    if not NAME.fullmatch(name):
+        raise SaveError(f"{name!r} is not a snapshot name")
+    try:
+        sums = verify(store / name)
+    except (SaveError, OSError) as error:
+        raise SaveError(f"snapshot {name} did not verify: {error}") from None
+    files_root = store / name / "files"
+    check(files_root, required)
+    refuse_linked_parents(profile)
+
+    for item in CONTENT:
+        # Staged copies of an earlier, killed restore. The snapshot still holds them.
+        for leftover in (profile / item).parent.glob(f"{Path(item).name}.restore-new-*"):
+            remove(leftover)
+
+    previous = None
+    if any(present(profile / item) for item in CONTENT):
+        previous = snapshot(profile, store, "pre-restore", required)
+        print(f"the state before this restore is in {previous}")
+    else:
+        print("there is nothing to snapshot in the profile")
+
+    stamp = datetime.now(timezone.utc).strftime(STAMP)
+    moves = [(profile / item,
+              profile / f"{item}.restore-new-{stamp}",
+              profile / f"{item}.restore-old-{stamp}", item) for item in CONTENT]
+    made, old_copies, moved = [], [], False
+    try:
+        for _, new, _, item in moves:
+            stage(files_root, sums, new, item, made)
+        # Move everything aside before anything goes in: until the last rename,
+        # something is missing and the launch check refuses the profile.
+        for current, _, old, _ in moves:
+            if present(current):
+                os.rename(current, old)
+                old_copies.append(old)
+                moved = True
+        for current, new, _, _ in moves:
+            os.rename(new, current)
+            moved = True
+        for current, _, _, _ in moves:
+            sync_directory(current.parent)
+    except BaseException:
+        for _, new, _, _ in moves:
+            if present(new):
+                remove(new)
+        if not moved:
+            for directory in reversed(made):
+                directory.rmdir()
+        elif previous:
+            print(f"restore stopped part way; the earlier state is in {previous}; "
+                  "run restore again", file=sys.stderr)
+        raise
+    for old in old_copies:
+        try:
+            remove(old)
+        except OSError as error:
+            print(f"warning: could not remove {old}: {error}", file=sys.stderr)
+    prune_pre_restore(store)
+    print(f"restored {name}")
+
+
+def snapshot_names(store):
+    """Every entry of the store that is named like a snapshot, oldest first."""
+    try:
+        return sorted(name for name in os.listdir(store) if NAME.fullmatch(name))
+    except FileNotFoundError:
+        return []
+
+
+def verify_command(store, wanted):
+    if wanted is not None and wanted not in snapshot_names(store):
+        raise SaveError(f"there is no snapshot {wanted!r}")
+    names = snapshot_names(store) if wanted is None else [wanted]
+    if not names:
+        print("there are no snapshots")
+    failed = 0
+    for name in names:
+        try:
+            verify(store / name)
+        except (SaveError, OSError) as error:
+            failed += 1
+            print(f"{name} FAILED {' '.join(str(error).splitlines())}")
+        else:
+            print(f"{name} ok")
+    if failed:
+        raise SaveError(f"{failed} of {len(names)} snapshots failed verification")
+
+
+def list_command(store):
+    for name in snapshot_names(store):
+        state = "ok" if verifies(store / name) else "FAILED"
+        kept = " kept" if is_kept(store, name) else ""
+        print(f"{name} {NAME.fullmatch(name)[2]} {state}{kept}")
+
+
+def run(arguments):
+    parser = Parser(description=__doc__.partition("\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    subs = {command: commands.add_parser(command)
+            for command in ("check", "snapshot", "verify", "list", "restore", "prune")}
+    for command in ("check", "snapshot", "restore"):
+        subs[command].add_argument("--profile", required=True, type=Path)
+        subs[command].add_argument("--require", action="append", default=[],
+                                   metavar="RELATIVE-PATH")
+    for command in ("snapshot", "verify", "list", "restore", "prune"):
+        subs[command].add_argument("--store", required=True, type=Path)
+    for command in ("snapshot", "restore", "prune"):
+        subs[command].add_argument("--lock", required=True, type=Path)
+        subs[command].add_argument("--lock-fd", type=int)
+    subs["snapshot"].add_argument("--kind", required=True, choices=("pre", "post", "drift"))
+    subs["check"].add_argument("--store", type=Path)
+    subs["snapshot"].add_argument("--clean-exit", action="store_true",
+                                  help="with --kind post: the game ended normally")
+    subs["snapshot"].add_argument("--tag", help="12 hex digits, with --kind drift")
+    subs["verify"].add_argument("name", nargs="?", metavar="NAME")
+    subs["restore"].add_argument("name", metavar="NAME")
+    args = parser.parse_args(arguments)
+
+    if args.command == "verify":
+        verify_command(args.store.absolute(), args.name)
+        return
+    if args.command == "list":
+        list_command(args.store.absolute())
+        return
+    if args.command == "prune":
+        hold(args.lock, args.lock_fd)
+        prune(args.store.absolute())
+        return
+    profile = args.profile.absolute()
+    if args.command == "check":
+        check(profile, args.require, args.store and args.store.absolute())
+        return
+    real_profile, real_store = profile.resolve(), args.store.resolve()
+    if real_store.is_relative_to(real_profile) or real_profile.is_relative_to(real_store):
+        raise SaveError("the profile and the snapshot store must be separate")
+    hold(args.lock, args.lock_fd)
+    store = args.store.absolute()
+    if args.command == "restore":
+        restore(profile, store, args.name, args.require)
+        return
+    if args.kind == "drift":
+        if args.tag is None or not TAG.fullmatch(args.tag):
+            raise SaveError("--kind drift needs --tag with 12 hex digits")
+    elif args.tag is not None:
+        raise SaveError("--tag is only for --kind drift")
+    if args.clean_exit and args.kind != "post":
+        raise SaveError("--clean-exit is only for --kind post")
+    # After play, copy whatever is there: a damaged state is the one to record.
+    if args.kind != "post":
+        check(profile, args.require, store)
+    else:
+        check_required(args.require)
+    name = snapshot(profile, store, args.kind, args.require, args.tag, args.clean_exit)
+    if args.kind == "post":
+        try:
+            check(profile, args.require, store)
+        except (SaveError, OSError) as error:
+            reason = " ".join(str(error).splitlines())
+            print(f"warning: the profile would be refused at the next launch: {reason}",
+                  file=sys.stderr)
+    print(name)
+
+
+def main():
+    os.umask(0o077)
+    try:
+        run(sys.argv[1:])
+    except (SaveError, OSError, ValueError) as error:
+        reason = " ".join(str(error).splitlines())
+        print(f"tacoshell-save: {reason}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -30,6 +30,9 @@ if(BUILD_TESTING)
     add_test(NAME launcher COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/launcher.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/tacoshell-launch")
+    add_test(NAME save COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/save.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/tacoshell-save")
     add_test(NAME retroarch_check COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/retroarch_check.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/retroarch-check")
