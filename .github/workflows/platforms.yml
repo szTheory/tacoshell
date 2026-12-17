@@ -26,8 +26,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
         run: |
+          # A caller's event and ref are visible here. Skip only this
+          # workflow's own schedule, never a call from another workflow.
           run=true
-          if [ "$EVENT" = schedule ]; then
+          if [ "$EVENT" = schedule ] &&
+             case "$GITHUB_WORKFLOW_REF" in */platforms.yml@*) true ;; *) false ;; esac; then
             last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/platforms.yml/runs?branch=main&status=success&per_page=1" \
               --jq '.workflow_runs[0].head_sha // ""')
             [ "$last" != "$GITHUB_SHA" ] || run=false

@@ -34,7 +34,7 @@ about macOS.
 `.github/workflows/platforms.yml` builds and tests on macOS weekly when `main`
 has changed, and on demand. There is no Windows target.
 
-There is no release workflow yet. One must not run on a schedule, must call
-`platforms.yml` with `uses:`, and its publishing job must list that call and the
-Linux checks in `needs`, so that nothing is published after a failed or skipped
-platform job.
+There is no release workflow yet. One must call both `ci.yml` and
+`platforms.yml` with `uses:`, granting `actions: read` to the latter, and its
+publishing job must list both calls in `needs`, so that nothing is published
+after a failed check.
