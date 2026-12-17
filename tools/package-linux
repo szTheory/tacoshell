@@ -73,7 +73,7 @@ umask 022
 
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mode=0755 \
     --mtime="@$SOURCE_DATE_EPOCH" -cf "$work/package.tar" -C "$install" \
-    bin/tacoshell-diagnostic bin/tacoshell-launch
+    bin/tacoshell-diagnostic bin/tacoshell-launch share/doc/tacoshell/LICENSE
 gzip -n -9 -c "$work/package.tar"
 BUILD
 
