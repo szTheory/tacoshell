@@ -23,3 +23,18 @@ Full development and release checks should run from a public-only checkout
 with synthetic or rights-cleared inputs. An owner-local gameplay run is a
 separate manual check and can yield a minimized public regression without
 publishing the original content or log.
+
+## CI and releases
+
+Pull requests are gated on Linux only, by the `ci` job in
+`.github/workflows/ci.yml`. It fails unless every job it needs succeeded, so a
+new pull-request job must be added to its `needs`. A Linux pass says nothing
+about macOS.
+
+`.github/workflows/platforms.yml` builds and tests on macOS weekly when `main`
+has changed, and on demand. There is no Windows target.
+
+There is no release workflow yet. One must not run on a schedule, must call
+`platforms.yml` with `uses:`, and its publishing job must list that call and the
+Linux checks in `needs`, so that nothing is published after a failed or skipped
+platform job.

@@ -28,9 +28,8 @@ On the authored fixture, in this host:
 - a second RetroArch process restored the save and showed it.
 
 A pass says nothing about the EKA2L1 core or about any game. No audio is
-asserted. The check has been observed only on emulated amd64. No native x86_64
-result and no CI result exists until the workflow in
-`.github/workflows/retroarch-check.yml` has run.
+asserted. Measured figures below come from emulated amd64. The native x86_64
+result is the `retroarch` job in `.github/workflows/ci.yml`.
 
 ## How it runs
 
