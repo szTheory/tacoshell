@@ -85,10 +85,13 @@ $tool prune    --store S --lock L
 ```
 
 `--kind` is `pre`, `post` or `drift` (with `--tag` and 12 hex digits, for a
-changed frontend build). The first snapshot of a store is its `baseline`. A
-`drift` snapshot is written once per tag, and `pre` after that. `check` and
-`snapshot` refuse a profile in which a content item or `--require` path is
-missing, empty or a link. `snapshot`, `restore` and `prune` take the lock file
+changed frontend build). The first `pre` or `drift` snapshot of a store is its
+`baseline`. A `drift` snapshot is written once per tag, and `pre` after that.
+`check` and `snapshot` refuse a profile in which a content item or `--require`
+path is missing, empty or a link. The exception is `--kind post`, the copy
+after play: it copies whatever is there, so that a lost save or an emptied
+configuration is recorded, and prints a `warning:` line if the next check would
+refuse the profile. It still refuses links. `snapshot`, `restore` and `prune` take the lock file
 `L`, so they refuse to run while the game holds it (`--lock-fd` lends them a
 lock the caller already holds).
 
@@ -101,6 +104,11 @@ missing. If it is interrupted during the replacement, the profile is left with
 something missing, so the launch check refuses it. Run `restore` again; the
 earlier state is in the first `pre-restore` snapshot. Copies named
 `*.restore-old-*` beside the content items can also remain.
+
+A snapshot does not hold the device ROM or the Z: drive
+(`system/eka2l1/roms`, `system/eka2l1/drives/z`), nor any other drive than C:.
+Restoring into a lost profile therefore does not give a bootable one. Put those
+back from your own firmware setup before playing.
 
 ### Format and recovery by hand
 
@@ -116,6 +124,10 @@ copy the contents of `files/` into the profile. The digests detect
 corruption. They do not detect deliberate tampering, because whoever can change
 a file can change the list too. `sha256sum -c` does not report added files;
 `verify` does.
+
+A file manager can add its own files, such as `.directory` or `.DS_Store`, to a
+folder you browse. `verify` then fails and `restore` refuses the snapshot.
+Delete the added file and run `verify` again.
 
 ### What is kept
 

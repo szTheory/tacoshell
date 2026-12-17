@@ -92,13 +92,17 @@ def require_content(profile, relative):
         raise SaveError(f"{path} is empty")
 
 
-def check(profile, required):
+def check_required(required):
     for name in required:
         path = Path(name)
         if (path.is_absolute() or ".." in path.parts
                 or not any(path == Path(item) or Path(item) in path.parents
                            for item in CONTENT)):
             raise SaveError(f"--require {name!r} is not a path inside the snapshot contents")
+
+
+def check(profile, required):
+    check_required(required)
     for relative in (*CONTENT, *required):
         require_content(profile, relative)
 
@@ -214,8 +218,8 @@ def next_name(store, kind, tag=None):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     if stamps:
         now = max(now, datetime.strptime(max(stamps), STAMP) + timedelta(microseconds=1))
-    # A pre-restore snapshot skips the profile check, so it is never the baseline.
-    if kind != "pre-restore" and not any(
+    # These kinds skip the profile check, so they are never the baseline.
+    if kind not in ("post", "pre-restore") and not any(
             match and match[2] == "baseline" and verifies(store / match[0])
             for match in matches):
         kind = "baseline"
@@ -261,6 +265,7 @@ def snapshot(profile, store, kind, required, tag=None):
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
     name = next_name(store, kind, tag)
     partial = store / f".partial-{name}"
+    shutil.rmtree(partial, ignore_errors=True)  # left by a killed run
     partial.mkdir()
     try:
         files_root = partial / "files"
@@ -275,6 +280,9 @@ def snapshot(profile, store, kind, required, tag=None):
         partial.rename(store / name)
     finally:
         shutil.rmtree(partial, ignore_errors=True)
+    # The lock is held, so any other partial folder is from a killed run.
+    for leftover in store.glob(".partial-*"):
+        shutil.rmtree(leftover, ignore_errors=True)
     sync_directory(store)
     for path in shrunk:
         print(f"warning: {path} is smaller or missing than in snapshot {previous}; "
@@ -397,6 +405,11 @@ def restore(profile, store, name, required):
     files_root = store / name / "files"
     check(files_root, required)
     refuse_linked_parents(profile)
+
+    for item in CONTENT:
+        # Staged copies of an earlier, killed restore. The snapshot still holds them.
+        for leftover in (profile / item).parent.glob(f"{Path(item).name}.restore-new-*"):
+            remove(leftover)
 
     previous = None
     if any(present(profile / item) for item in CONTENT):
@@ -526,8 +539,20 @@ def run(arguments):
             raise SaveError("--kind drift needs --tag with 12 hex digits")
     elif args.tag is not None:
         raise SaveError("--tag is only for --kind drift")
-    check(profile, args.require)
-    print(snapshot(profile, store, args.kind, args.require, args.tag))
+    # After play, copy whatever is there: a damaged state is the one to record.
+    if args.kind != "post":
+        check(profile, args.require)
+    else:
+        check_required(args.require)
+    name = snapshot(profile, store, args.kind, args.require, args.tag)
+    if args.kind == "post":
+        try:
+            check(profile, args.require)
+        except (SaveError, OSError) as error:
+            reason = " ".join(str(error).splitlines())
+            print(f"warning: the profile would be refused at the next launch: {reason}",
+                  file=sys.stderr)
+    print(name)
 
 
 def main():

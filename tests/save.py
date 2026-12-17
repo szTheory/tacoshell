@@ -164,7 +164,10 @@ def test_snapshot_round_trip():
 
 def test_kinds():
     with fixture() as made:
-        first = made.snapshot("--kind", "post")
+        # An after-play copy skips the profile check, so it is never the baseline.
+        early = made.snapshot("--kind", "post")
+        assert early.endswith("-post"), early
+        first = made.snapshot()
         assert first.endswith("-baseline"), first
         second = made.snapshot()
         assert second.endswith("-pre"), second
@@ -420,6 +423,58 @@ def test_no_warning_without_a_shrink():
         empty(made.profile / save)
         assert warned(succeeded(made.run("restore", name)))
         assert (made.store / f"{previous}.keep").exists()
+
+
+def test_after_play_copy_is_not_gated():
+    save = APP + "/progress.bin"
+    cases = (
+        (lambda profile: shutil.rmtree(profile / APP), "is missing", True),
+        (lambda profile: emptied_directory(profile / APP), "is empty", True),
+        (lambda profile: empty(profile / "cwd/config.yml"), "is empty", False),
+        (lambda profile: (profile / "cwd/config.yml").unlink(), "is missing", False),
+        (lambda profile: (profile / "system/eka2l1/devices.yml").unlink(), "is missing", False),
+        (lambda profile: shutil.rmtree(profile), "is missing", True),
+    )
+    for damage, words, lost in cases:
+        with fixture() as made:
+            previous = made.snapshot()
+            damage(made.profile)
+            left = content(made.profile)
+            result = succeeded(made.run("snapshot", "--kind", "post"))
+            name = result.stdout.strip()
+            assert name.endswith("-post"), name
+            assert content(made.store / name / "files") == left
+            succeeded(made.run("verify"))
+            lines = warned(result)
+            assert any("next launch" in line and words in line for line in lines), lines
+            assert (made.store / f"{previous}.keep").exists() == lost, lines
+            assert any(save in line and previous in line for line in lines) == lost, lines
+    with fixture() as made:
+        succeeded(made.run("snapshot"))
+        assert not warned(succeeded(made.run("snapshot", "--kind", "post")))
+        refused(made.run("snapshot", "--kind", "post", require=("cwd",)), "--require")
+        (made.profile / APP / "link").symlink_to("progress.bin")
+        refused(made.run("snapshot", "--kind", "post"), "link")
+
+
+def test_killed_run_leftovers_are_removed():
+    with fixture() as made:
+        made.plant("29990101T000000000000Z-pre", CONTENT)
+        # What a killed run leaves when the clock was behind: the same name comes up again.
+        collision = made.store / ".partial-29990101T000000000001Z-baseline"
+        older = made.store / ".partial-20200101T000000000000Z-pre"
+        for partial in (collision, older):
+            (partial / "files").mkdir(parents=True)
+        shutil.rmtree(made.store / "29990101T000000000000Z-pre" / "files")  # no baseline yet
+        name = made.snapshot()
+        assert name == collision.name[len(".partial-"):], name
+        assert not list(made.store.glob(".partial-*"))
+        stale = made.profile / "cwd/config.yml.restore-new-20200101T000000000000Z"
+        stale.write_bytes(b"half a copy")
+        old = made.profile / "cwd/config.yml.restore-old-20200101T000000000000Z"
+        old.write_bytes(b"moved aside")
+        succeeded(made.run("restore", name))
+        assert not stale.exists() and old.exists()
 
 
 def test_verify_and_list():
