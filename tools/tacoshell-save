@@ -6,6 +6,7 @@ running "sha256sum -c ../SHA256SUMS" inside files/ checks it without this tool.
 """
 
 import argparse
+from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -20,6 +21,15 @@ import sys
 CONTENT = ("system/eka2l1/drives/c", "system/eka2l1/devices.yml", "cwd/config.yml")
 STAMP = "%Y%m%dT%H%M%S%fZ"
 NAME = re.compile(r"(\d{8}T\d{12}Z)-(baseline|pre|post|drift-[a-f0-9]{12}|pre-restore)")
+TAG = re.compile(r"[a-f0-9]{12}")
+# Retention. Baseline, drift and kept snapshots are never pruned.
+AUTOMATIC = ("pre", "post")
+NEWEST_KEPT = 10  # newest automatic snapshots
+DAYS_KEPT = 7  # newest automatic snapshot of each recent local day played
+CONTENTS_KEPT = 10  # newest automatic snapshot of each recent distinct state
+PRE_RESTORE_KEPT = 10
+# date is the local date; content is the SHA256SUMS body.
+Entry = namedtuple("Entry", "name kind date content kept")
 
 
 class SaveError(Exception):
@@ -198,7 +208,7 @@ def copy_contents(profile, files_root):
     return sums
 
 
-def next_name(store, kind):
+def next_name(store, kind, tag=None):
     matches = [NAME.fullmatch(path.name) for path in store.iterdir()]
     stamps = [match[1] for match in matches if match]
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -209,12 +219,47 @@ def next_name(store, kind):
             match and match[2] == "baseline" and verifies(store / match[0])
             for match in matches):
         kind = "baseline"
+    if kind == "drift":
+        seen = any(match and match[2] == f"drift-{tag}" and verifies(store / match[0])
+                   for match in matches)
+        kind = "pre" if seen else f"drift-{tag}"
     return f"{now.strftime(STAMP)}-{kind}"
 
 
-def snapshot(profile, store, kind):
+def keep_shrunk(store, partial, sums, required):
+    """Compare the saves with the newest earlier snapshot that verifies.
+
+    If a file under a required path is smaller or gone, mark that snapshot to
+    be kept and return its name and the paths.
+    """
+    required = [Path(name) for name in required]
+    for previous in reversed(snapshot_names(store)) if required else ():
+        try:
+            earlier = verify(store / previous)
+        except (SaveError, OSError):
+            continue
+        shrunk = []
+        for name in sorted(earlier):
+            path = Path(name)
+            if any(path == item or item in path.parents for item in required) and (
+                    name not in sums or (partial / "files" / name).stat().st_size
+                    < (store / previous / "files" / name).stat().st_size):
+                shrunk.append(name)
+        if shrunk:
+            descriptor = os.open(store / f"{previous}.keep",
+                                 os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            sync_directory(store)
+        return previous, shrunk
+    return None, []
+
+
+def snapshot(profile, store, kind, required, tag=None):
     store.mkdir(mode=0o700, parents=True, exist_ok=True)
-    name = next_name(store, kind)
+    name = next_name(store, kind, tag)
     partial = store / f".partial-{name}"
     partial.mkdir()
     try:
@@ -226,11 +271,78 @@ def snapshot(profile, store, kind):
             sync_directory(directory)
         if not verifies(partial):
             raise SaveError("the snapshot did not verify after writing")
+        previous, shrunk = keep_shrunk(store, partial, sums, required)
         partial.rename(store / name)
     finally:
         shutil.rmtree(partial, ignore_errors=True)
     sync_directory(store)
+    for path in shrunk:
+        print(f"warning: {path} is smaller or missing than in snapshot {previous}; "
+              "that snapshot is kept, nothing was restored", file=sys.stderr)
     return name
+
+
+def retained(entries):
+    """Which of these verified snapshots the retention rule keeps."""
+    newest = sorted((Entry(*entry) for entry in entries),
+                    key=lambda entry: entry.name, reverse=True)
+    keep = {entry.name for entry in newest
+            if entry.kept or entry.kind == "baseline" or entry.kind.startswith("drift-")}
+    keep.update([entry.name for entry in newest
+                 if entry.kind == "pre-restore"][:PRE_RESTORE_KEPT])
+    automatic = [entry for entry in newest if entry.kind in AUTOMATIC]
+    keep.update(entry.name for entry in automatic[:NEWEST_KEPT])
+    days, contents = {}, {}
+    for entry in automatic:
+        days.setdefault(entry.date, entry.name)
+        contents.setdefault(entry.content, entry.name)
+    keep.update(days[day] for day in sorted(days, reverse=True)[:DAYS_KEPT])
+    keep.update(list(contents.values())[:CONTENTS_KEPT])
+    return keep
+
+
+def local_date(stamp):
+    return datetime.strptime(stamp, STAMP).replace(tzinfo=timezone.utc).astimezone().date()
+
+
+def is_kept(store, name):
+    return os.path.lexists(store / f"{name}.keep")
+
+
+def expired(store):
+    """Verified snapshots the retention rule no longer keeps, oldest first.
+
+    A folder that does not verify counts toward no limit and is left alone.
+    """
+    entries = []
+    for name in snapshot_names(store):
+        if not verifies(store / name):
+            continue
+        stamp, kind = NAME.fullmatch(name).groups()
+        entries.append(Entry(name, kind, local_date(stamp),
+                             (store / name / "SHA256SUMS").read_bytes(), is_kept(store, name)))
+    keep = retained(entries)
+    return [entry for entry in entries if entry.name not in keep]
+
+
+def prune(store):
+    for entry in expired(store):
+        shutil.rmtree(store / entry.name)
+        print(f"removed {entry.name}")
+    if present(store):
+        sync_directory(store)
+
+
+def prune_pre_restore(store):
+    """Restore's share of pruning. A failure here never fails the restore."""
+    try:
+        for entry in expired(store):
+            if entry.kind == "pre-restore":
+                shutil.rmtree(store / entry.name)
+        sync_directory(store)
+    except OSError as error:
+        print(f"warning: could not remove an old pre-restore snapshot: {error}",
+              file=sys.stderr)
 
 
 def make_directory(path, made):
@@ -288,7 +400,7 @@ def restore(profile, store, name, required):
 
     previous = None
     if any(present(profile / item) for item in CONTENT):
-        previous = snapshot(profile, store, "pre-restore")
+        previous = snapshot(profile, store, "pre-restore", required)
         print(f"the state before this restore is in {previous}")
     else:
         print("there is nothing to snapshot in the profile")
@@ -329,6 +441,7 @@ def restore(profile, store, name, required):
             remove(old)
         except OSError as error:
             print(f"warning: could not remove {old}: {error}", file=sys.stderr)
+    prune_pre_restore(store)
     print(f"restored {name}")
 
 
@@ -362,24 +475,26 @@ def verify_command(store, wanted):
 def list_command(store):
     for name in snapshot_names(store):
         state = "ok" if verifies(store / name) else "FAILED"
-        print(f"{name} {NAME.fullmatch(name)[2]} {state}")
+        kept = " kept" if is_kept(store, name) else ""
+        print(f"{name} {NAME.fullmatch(name)[2]} {state}{kept}")
 
 
 def run(arguments):
     parser = Parser(description=__doc__.partition("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     subs = {command: commands.add_parser(command)
-            for command in ("check", "snapshot", "verify", "list", "restore")}
+            for command in ("check", "snapshot", "verify", "list", "restore", "prune")}
     for command in ("check", "snapshot", "restore"):
         subs[command].add_argument("--profile", required=True, type=Path)
         subs[command].add_argument("--require", action="append", default=[],
                                    metavar="RELATIVE-PATH")
-    for command in ("snapshot", "verify", "list", "restore"):
+    for command in ("snapshot", "verify", "list", "restore", "prune"):
         subs[command].add_argument("--store", required=True, type=Path)
-    for command in ("snapshot", "restore"):
+    for command in ("snapshot", "restore", "prune"):
         subs[command].add_argument("--lock", required=True, type=Path)
         subs[command].add_argument("--lock-fd", type=int)
-    subs["snapshot"].add_argument("--kind", required=True, choices=("pre", "post"))
+    subs["snapshot"].add_argument("--kind", required=True, choices=("pre", "post", "drift"))
+    subs["snapshot"].add_argument("--tag", help="12 hex digits, with --kind drift")
     subs["verify"].add_argument("name", nargs="?", metavar="NAME")
     subs["restore"].add_argument("name", metavar="NAME")
     args = parser.parse_args(arguments)
@@ -389,6 +504,10 @@ def run(arguments):
         return
     if args.command == "list":
         list_command(args.store.absolute())
+        return
+    if args.command == "prune":
+        hold(args.lock, args.lock_fd)
+        prune(args.store.absolute())
         return
     profile = args.profile.absolute()
     if args.command == "check":
@@ -402,8 +521,13 @@ def run(arguments):
     if args.command == "restore":
         restore(profile, store, args.name, args.require)
         return
+    if args.kind == "drift":
+        if args.tag is None or not TAG.fullmatch(args.tag):
+            raise SaveError("--kind drift needs --tag with 12 hex digits")
+    elif args.tag is not None:
+        raise SaveError("--tag is only for --kind drift")
     check(profile, args.require)
-    print(snapshot(profile, store, args.kind))
+    print(snapshot(profile, store, args.kind, args.require, args.tag))
 
 
 def main():

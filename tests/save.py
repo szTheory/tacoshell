@@ -1,11 +1,13 @@
 """Check tacoshell-save's profile check, snapshot and lock on an authored profile."""
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from datetime import date, timedelta
 import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
 import io
+import itertools
 import os
 from pathlib import Path
 import re
@@ -347,6 +349,79 @@ DAMAGE = (
 )
 
 
+def warned(result):
+    return [line for line in result.stderr.splitlines() if line.startswith("warning:")]
+
+
+def test_shrunk_save_keeps_earlier():
+    save = APP + "/progress.bin"
+    shrinks = (
+        lambda profile: (profile / save).write_bytes(b"short"),
+        lambda profile: empty(profile / save),  # zero bytes beside another file
+        lambda profile: (profile / save).unlink(),
+    )
+    for shrink in (None, *shrinks):
+        with fixture() as made:
+            made.plant("20260101T000000000000Z-baseline", CONTENT)
+            larger = dict(CONTENT, **{save: b"authored progress, far along"})
+            previous = made.plant("20260102T000000000000Z-pre", larger)
+            (made.profile / save).write_bytes(larger[save])
+            if shrink:
+                shrink(made.profile)
+            result = succeeded(made.run("snapshot"))
+            marker = made.store / f"{previous}.keep"
+            if shrink:
+                assert warned(result) == [
+                    f"warning: {save} is smaller or missing than in snapshot {previous}; "
+                    "that snapshot is kept, nothing was restored"], result.stderr
+                assert marker.read_bytes() == b""
+                assert f"{previous} pre ok kept\n" in succeeded(made.run("list")).stdout
+            else:
+                assert not warned(result) and not marker.exists(), result.stderr
+            # Later distinct states on later days push it out of every window.
+            for day in range(1, 15):
+                made.plant(f"202606{day:02d}T120000000000Z-pre",
+                           dict(larger, **{save: b"x" * (40 + day)}))
+            succeeded(made.run("prune"))
+            assert (made.store / previous).exists() == bool(shrink)
+            if shrink:
+                succeeded(made.run("verify", previous))
+
+
+def test_no_warning_without_a_shrink():
+    save = APP + "/progress.bin"
+    changes = (
+        lambda profile: (profile / save).write_bytes(b"Authored progress"),  # same size
+        lambda profile: (profile / save).write_bytes(b"authored progress and more"),
+        lambda profile: (profile / APP / "added.dat").write_bytes(b""),
+    )
+    for edit in changes:
+        with fixture() as made:
+            first = succeeded(made.run("snapshot"))  # nothing earlier to compare with
+            edit(made.profile)
+            second = succeeded(made.run("snapshot"))
+            assert not warned(first) and not warned(second), second.stderr
+            assert not list(made.store.glob("*.keep"))
+    with fixture() as made:
+        made.snapshot()
+        empty(made.profile / save)
+        assert not warned(succeeded(made.run("snapshot", require=())))
+        assert not list(made.store.glob("*.keep"))
+    with fixture() as made:
+        previous = made.snapshot()
+        empty(made.profile / save)
+        (made.store / f"{previous}.keep").symlink_to(made.root / "elsewhere")
+        refused(made.run("snapshot"), "symbolic link")  # no marker, so no snapshot
+        assert made.names() == [previous]
+    with fixture() as made:
+        # A restore's own snapshot is compared like any other.
+        name = made.snapshot()
+        previous = made.snapshot()
+        empty(made.profile / save)
+        assert warned(succeeded(made.run("restore", name)))
+        assert (made.store / f"{previous}.keep").exists()
+
+
 def test_verify_and_list():
     with fixture() as made:
         for store_exists in (False, True):
@@ -529,6 +604,189 @@ def test_interrupted_swap_refuses_to_launch():
             succeeded(made.run("restore", name))
             assert content(made.profile) == earlier
     assert interrupted == 6, interrupted
+
+
+def independent_kept(entries):
+    """The retention rule stated per snapshot, as a second source for the tool's."""
+    found = set()
+    for entry in entries:
+        name, kind, day, held, marked = entry
+        newer = [other for other in entries if other[0] > name]
+        keep = marked or kind == "baseline" or kind.startswith("drift-")
+        if kind == "pre-restore":
+            keep = keep or sum(other[1] == kind for other in newer) < 10
+        if kind in ("pre", "post"):
+            automatic = [other for other in entries if other[1] in ("pre", "post")]
+            after = [other for other in newer if other[1] in ("pre", "post")]
+            keep = keep or len(after) < 10
+            keep = keep or (all(other[2] != day for other in after)
+                            and len({other[2] for other in automatic if other[2] > day}) < 7)
+            keep = keep or (all(other[3] != held for other in after)
+                            and len({other[3] for other in after}) < 10)
+        if keep:
+            found.add(name)
+    return found
+
+
+def generated_entries():
+    contents = (
+        lambda index: "same",
+        str,
+        lambda index: str(index % 3),
+        lambda index: str(index % 11),
+        lambda index: "earlier" if index < 2 else "later",
+    )
+    for count, per_day, content_of, restores, marked, protected in itertools.product(
+            (0, 1, 10, 11, 27, 40), (1, 3, 20), contents, (0, 10, 11, 13),
+            (0, 1, 5), (False, True)):
+        kinds = ["baseline", "drift-0123456789ab"] if protected else []
+        kinds += ["post" if index % 2 else "pre" for index in range(count)]
+        # Spread the pre-restore snapshots among the others.
+        for index in range(restores):
+            kinds.insert(min(len(kinds), index * 3), "pre-restore")
+        yield [(f"{index:04d}", kind,
+                date(2026, 1, 1) + timedelta(days=index // per_day),
+                content_of(index),
+                bool(marked) and index % (marked * 7) == 0)
+               for index, kind in enumerate(kinds)]
+
+
+def test_retention_property():
+    tool = load()
+    cases = 0
+    for entries in generated_entries():
+        cases += 1
+        kept = tool.retained(entries)
+        assert kept == independent_kept(entries), entries
+        survivors = [entry for entry in entries if entry[0] in kept]
+        unmarked = [entry for entry in survivors if not entry[4]]
+        assert sum(entry[1] in ("pre", "post") for entry in unmarked) <= 27
+        assert sum(entry[1] == "pre-restore" for entry in unmarked) <= 10
+        for name, kind, _, held, _ in entries:
+            if name in kept or any(entry[3] == held for entry in survivors):
+                continue
+            newer = [entry for entry in survivors if entry[0] > name]
+            if kind == "pre-restore":
+                assert sum(entry[1] == kind for entry in newer) >= 10, (name, entries)
+            else:
+                assert kind in ("pre", "post"), (name, kind)
+                later = {entry[3] for entry in newer if entry[1] in ("pre", "post")}
+                assert len(later) >= 10, (name, entries)
+    assert cases == 2160, cases
+
+
+def test_repeated_launches_keep_the_earlier_state():
+    tool = load()
+    start = date(2026, 1, 1)
+    entries = [("0000", "pre", start, "before", False)]
+    entries += [(f"{index:04d}", "pre", start + timedelta(days=index), "after", False)
+                for index in range(1, 31)]
+    assert "0000" in tool.retained(entries)
+
+
+def test_restore_bounds_pre_restore():
+    with fixture() as made:
+        first = made.snapshot()
+        for _ in range(12):
+            succeeded(made.run("restore", first))
+        assert len(made.names("pre-restore")) == 10
+        assert content(made.store / first / "files") == content(made.profile)
+        for index, name in enumerate(made.names("pre-restore")):
+            shutil.rmtree(made.store / name)
+        planted = [made.plant(f"20260101T0000{index:02d}000000Z-pre-restore",
+                              dict(CONTENT, **{APP + "/progress.bin": b"state %d" % index}))
+                   for index in range(10)]
+        damaged = made.plant("20250101T000000000000Z-pre-restore", CONTENT)
+        flip(made.store / damaged / "files" / APP / "progress.bin")
+
+        # A restore that fails at the swap removes nothing, not even the oldest.
+        tool = load()
+        original = os.rename
+
+        def failing(source, target, *args, **kwargs):
+            if ".restore-" in f"{source}{target}":
+                raise OSError("authored interruption")
+            return original(source, target, *args, **kwargs)
+
+        os.rename = failing
+        try:
+            with made.lock.open("r+") as lent:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    tool.run(made.arguments("restore", "--lock-fd", str(lent.fileno()),
+                                            planted[0]))
+        except OSError:
+            pass
+        else:
+            raise AssertionError("the interruption did not stop the restore")
+        finally:
+            os.rename = original
+        assert len(made.names("pre-restore")) == 12  # eleven that verify, one damaged
+        assert set(planted) < set(made.names("pre-restore"))
+
+        succeeded(made.run("restore", planted[0]))
+        assert content(made.profile)[APP + "/progress.bin"] == b"state 0"
+        remaining = made.names("pre-restore")
+        assert damaged in remaining and planted[0] not in remaining, remaining
+        assert len(remaining) == 11, remaining  # ten that verify, one damaged
+
+
+def test_prune_removes_only_what_it_may():
+    with fixture() as made:
+        state = dict(CONTENT)
+        old = [made.plant(f"20260101T0000{index:02d}000000Z-pre", state)
+               for index in range(12)]
+        (made.store / old[0]).rename(made.store / f".partial-{old[0]}")
+        flip(made.store / old[1] / "files" / APP / "progress.bin")
+        made.plant("unknown", state)
+        (made.store / old[2]).rename(made.root / "elsewhere")
+        (made.store / old[2]).symlink_to(made.root / "elsewhere")
+        newest = [made.plant(f"2026020{day}T000000000000Z-post", state) for day in range(1, 10)]
+        newest.append(made.plant("20260210T000000000000Z-post", state))
+        with made.lock.open("r+") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            before = listing(made.store)
+            refused(made.run("prune"), "running")
+            assert listing(made.store) == before
+        result = succeeded(made.run("prune"))
+        removed = old[3:]
+        assert result.stdout == "".join(f"removed {name}\n" for name in removed), result.stdout
+        assert sorted(path.name for path in made.store.iterdir()) == sorted(
+            [f".partial-{old[0]}", old[1], old[2], "unknown", *newest])
+        assert (made.root / "elsewhere").is_dir()
+    with fixture() as made:
+        assert succeeded(made.run("prune")).stdout == ""
+
+
+def test_drift():
+    with fixture() as made:
+        tag, other = "0123456789ab", "ba9876543210"
+        first = made.snapshot("--kind", "drift", "--tag", tag)
+        assert first.endswith("-baseline"), first
+        for wanted, kind in ((tag, f"drift-{tag}"), (tag, "pre"), (other, f"drift-{other}")):
+            name = made.snapshot("--kind", "drift", "--tag", wanted)
+            assert name.split("-", 1)[1] == kind, (name, kind)
+        flip(made.store / made.names(f"drift-{tag}")[0] / "files" / APP / "progress.bin")
+        assert made.snapshot("--kind", "drift", "--tag", tag).endswith(f"-drift-{tag}")
+        for extra in (("--kind", "drift"), ("--kind", "drift", "--tag", "0123456789AB"),
+                      ("--kind", "drift", "--tag", "abc"), ("--kind", "pre", "--tag", tag),
+                      ("--kind", "post", "--tag", tag)):
+            refused(made.run("snapshot", *extra), "--tag")
+
+
+def test_mutation_digest():
+    with TemporaryDirectory(prefix="tacoshell save mutant ") as directory:
+        lines = TOOL.read_text().split("\n")
+        marked = [index for index, line in enumerate(lines) if "mutation-site: digest" in line]
+        assert len(marked) == 1, marked
+        line = lines[marked[0]]
+        lines[marked[0]] = line[:len(line) - len(line.lstrip())] + "if False:"
+        mutant = Path(directory) / "mutant"
+        mutant.write_text("\n".join(lines))
+        with fixture() as made:
+            name = made.snapshot()
+            flip(made.store / name / "files" / APP / "progress.bin")
+            assert made.run("verify", name).returncode == 1
+            succeeded(made.run("verify", name, tool=mutant))
 
 
 def main(tool):
