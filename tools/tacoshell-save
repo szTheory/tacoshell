@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Check a guest profile and keep verified, hand-readable snapshots of its saves.
+
+A snapshot is STORE/NAME/files/RELATIVE-PATH beside STORE/NAME/SHA256SUMS, so
+running "sha256sum -c ../SHA256SUMS" inside files/ checks it without this tool.
+"""
+
+import argparse
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+
+# Guest C:, the device list and the emulator configuration.
+CONTENT = ("system/eka2l1/drives/c", "system/eka2l1/devices.yml", "cwd/config.yml")
+STAMP = "%Y%m%dT%H%M%S%fZ"
+NAME = re.compile(r"(\d{8}T\d{12}Z)-(baseline|pre|post|drift-[a-f0-9]{12}|pre-restore)")
+
+
+class SaveError(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise SaveError(message)
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+def stop(error):
+    raise error
+
+
+def walk(root):
+    """Return the directories and files under a real file or directory.
+
+    Anything else, including a link, is refused, as is a listing that fails.
+    """
+    def kind(path):
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            raise SaveError(f"{path} is a link")
+        if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+            raise SaveError(f"{path} is a special file")
+        return stat.S_ISDIR(mode)
+
+    if not kind(root):
+        return [], [root]
+    directories, files = [root], []
+    for directory, dirs, names in os.walk(root, onerror=stop):
+        for name in dirs + names:
+            path = Path(directory) / name
+            (directories if kind(path) else files).append(path)
+    return directories, files
+
+
+def require_content(profile, relative):
+    path = profile
+    for part in (None, *Path(relative).parts):
+        if part is not None:
+            path = path / part
+        try:
+            mode = path.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            raise SaveError(f"{path} is missing") from None
+        if stat.S_ISLNK(mode):
+            raise SaveError(f"{path} is a link")
+    _, files = walk(path)
+    if not files or (stat.S_ISREG(mode) and path.stat().st_size == 0):
+        raise SaveError(f"{path} is empty")
+
+
+def check(profile, required):
+    for name in required:
+        path = Path(name)
+        if (path.is_absolute() or ".." in path.parts
+                or not any(path == Path(item) or Path(item) in path.parents
+                           for item in CONTENT)):
+            raise SaveError(f"--require {name!r} is not a path inside the snapshot contents")
+    for relative in (*CONTENT, *required):
+        require_content(profile, relative)
+
+
+def hold(lock_path, inherited):
+    """Take the game lock. It is released only when every holder closes it."""
+    descriptor = inherited
+    if descriptor is None:
+        descriptor = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    if not os.path.samestat(os.fstat(descriptor), os.lstat(lock_path)):
+        raise SaveError("lock descriptor does not match the lock file")
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SaveError("the game is running; quit it and try again") from None
+
+
+def manifest(files_root, sums):
+    """Format a SHA256SUMS body from a mapping of relative path to digest."""
+    text = "".join(f"{sums[name]}  {name}\n" for name in sorted(sums))
+    return text.encode("utf-8", "surrogateescape")
+
+
+def verifies(snapshot):
+    """Whether files/ holds exactly what SHA256SUMS lists."""
+    files_root = snapshot / "files"
+    try:
+        _, files = walk(files_root)
+        sums = {path.relative_to(files_root).as_posix(): digest(path) for path in files}
+        walk(snapshot / "SHA256SUMS")
+        return (snapshot / "SHA256SUMS").read_bytes() == manifest(files_root, sums)
+    except (SaveError, OSError):
+        return False
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def write_synced(path, chunks):
+    checksum = hashlib.sha256()
+    with path.open("xb") as stream:
+        for chunk in chunks:
+            checksum.update(chunk)
+            stream.write(chunk)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return checksum.hexdigest()
+
+
+def copy_contents(profile, files_root):
+    sums = {}
+    for item in CONTENT:
+        directories, files = walk(profile / item)
+        for directory in directories:
+            (files_root / directory.relative_to(profile)).mkdir(parents=True, exist_ok=True)
+        for source in files:
+            relative = source.relative_to(profile).as_posix()
+            if "\n" in relative or "\\" in relative:
+                raise SaveError(f"unsupported file name {relative!r}")
+            target = files_root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open("rb") as stream:
+                sums[relative] = write_synced(
+                    target, iter(lambda: stream.read(1024 * 1024), b""))
+    return sums
+
+
+def next_name(store, kind):
+    matches = [NAME.fullmatch(path.name) for path in store.iterdir()]
+    stamps = [match[1] for match in matches if match]
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if stamps:
+        now = max(now, datetime.strptime(max(stamps), STAMP) + timedelta(microseconds=1))
+    if not any(match and match[2] == "baseline" and verifies(store / match[0])
+               for match in matches):
+        kind = "baseline"
+    return f"{now.strftime(STAMP)}-{kind}"
+
+
+def snapshot(profile, store, kind):
+    store.mkdir(mode=0o700, parents=True, exist_ok=True)
+    name = next_name(store, kind)
+    partial = store / f".partial-{name}"
+    partial.mkdir()
+    try:
+        files_root = partial / "files"
+        files_root.mkdir()
+        sums = copy_contents(profile, files_root)
+        write_synced(partial / "SHA256SUMS", [manifest(files_root, sums)])
+        for directory in walk(partial)[0]:
+            sync_directory(directory)
+        if not verifies(partial):
+            raise SaveError("the snapshot did not verify after writing")
+        partial.rename(store / name)
+    finally:
+        shutil.rmtree(partial, ignore_errors=True)
+    sync_directory(store)
+    return name
+
+
+def run(arguments):
+    parser = Parser(description=__doc__.partition("\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("check", "snapshot"):
+        sub = commands.add_parser(command)
+        sub.add_argument("--profile", required=True, type=Path)
+        sub.add_argument("--require", action="append", default=[], metavar="RELATIVE-PATH")
+    sub.add_argument("--store", required=True, type=Path)
+    sub.add_argument("--lock", required=True, type=Path)
+    sub.add_argument("--lock-fd", type=int)
+    sub.add_argument("--kind", required=True, choices=("pre", "post"))
+    args = parser.parse_args(arguments)
+
+    profile = args.profile.absolute()
+    if args.command == "check":
+        check(profile, args.require)
+        return
+    real_profile, real_store = profile.resolve(), args.store.resolve()
+    if real_store.is_relative_to(real_profile) or real_profile.is_relative_to(real_store):
+        raise SaveError("the profile and the snapshot store must be separate")
+    hold(args.lock, args.lock_fd)
+    check(profile, args.require)
+    print(snapshot(profile, args.store.absolute(), args.kind))
+
+
+def main():
+    os.umask(0o077)
+    try:
+        run(sys.argv[1:])
+    except (SaveError, OSError, ValueError) as error:
+        reason = " ".join(str(error).splitlines())
+        print(f"tacoshell-save: {reason}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
