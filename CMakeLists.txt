@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
-project(TacoShell VERSION 0.1.0 LANGUAGES C)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" TACOSHELL_VERSION LIMIT_COUNT 1)
+project(TacoShell VERSION ${TACOSHELL_VERSION} LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -11,6 +12,7 @@ add_executable(tacoshell-diagnostic src/diagnostic.c)
 target_link_libraries(tacoshell-diagnostic PRIVATE tacoshell_session)
 install(TARGETS tacoshell-diagnostic RUNTIME DESTINATION bin)
 install(PROGRAMS tools/tacoshell-launch DESTINATION bin)
+install(PROGRAMS tools/tacoshell-save DESTINATION bin)
 install(FILES LICENSE DESTINATION share/doc/tacoshell)
 
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
