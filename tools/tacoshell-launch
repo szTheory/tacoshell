@@ -86,19 +86,37 @@ def open_profile(profile):
 
 
 def stop_group(child):
-    try:
-        os.killpg(child.pid, signal.SIGTERM)
-    except ProcessLookupError:
+    """Stop the child's process group, falling back to the child itself.
+
+    A host that cannot signal the group (EPERM — a different session, as seen on
+    macOS CI) must not turn cleanup into a crash; signal the direct child instead
+    and bound both waits so a stubborn process cannot hang the caller.
+    """
+
+    def send(number):
+        try:
+            os.killpg(child.pid, number)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            try:
+                child.send_signal(number)
+            except ProcessLookupError:
+                return False
+            return True
+
+    if not send(signal.SIGTERM):
         return
     try:
         child.wait(timeout=2)
     except subprocess.TimeoutExpired:
         pass
+    send(signal.SIGKILL)
     try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except ProcessLookupError:
+        child.wait(timeout=5)
+    except subprocess.TimeoutExpired:
         pass
-    child.wait()
 
 
 def run_child(command, work, lock_fd):
