@@ -57,7 +57,7 @@ OUTCOMES = {"pass": 0, "harness-error": 2, "hang": 10, "crash": 11, "missing-sav
             "missing-input": 13, "blank-frame": 14, "stale-frame": 15, "mismatch": 16}
 
 # Everything the container can see of the checkout. Never the repository root.
-MOUNTS = ("CMakeLists.txt", "include", "src", "tests/fixtures", "tests/scenarios",
+MOUNTS = ("CMakeLists.txt", "VERSION", "include", "src", "tests/fixtures", "tests/scenarios",
           "tests/retroarch_fault_core.c", "tools/retroarch-check", "tools/tacoshell-launch")
 
 # Failures the check can produce for real, to show that it reports them. The
