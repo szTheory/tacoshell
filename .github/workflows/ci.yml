@@ -59,8 +59,34 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+      - name: Restore the pinned fixture image
+        id: image-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/retroarch-image.tar
+          key: retroarch-image-${{ hashFiles('tools/retroarch-check') }}
+      - name: Load the cached image
+        if: steps.image-cache.outputs.cache-hit == 'true'
+        run: docker load -i "$RUNNER_TEMP/retroarch-image.tar"
+      - name: Pre-pull the pinned base image
+        run: |
+          set -eu
+          base=ubuntu@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+          for attempt in 1 2 3 4; do
+            if docker pull --platform linux/amd64 "$base"; then exit 0; fi
+            echo "pull attempt $attempt failed; retrying" >&2
+            sleep $((attempt * 20))
+          done
+          echo "could not pull the pinned base image" >&2
+          exit 1
       - name: Build the host image and check the fixture
         run: tools/retroarch-check
+      - name: Save the image for the next run
+        if: steps.image-cache.outputs.cache-hit != 'true'
+        run: |
+          image=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep '^tacoshell-retroarch-check:' | head -1)
+          test -n "$image"
+          docker save "$image" -o "$RUNNER_TEMP/retroarch-image.tar"
       - name: Measure pacing (reported, not asserted)
         run: tools/retroarch-check --measure-pacing
       - name: Prove the check can fail
