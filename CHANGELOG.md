@@ -14,10 +14,10 @@ Tony Hawk's Pro Skater on the qualified route.
   it requires one); a deterministic, digest-pinned card preparation corrects it, and
   the formal gate then reaches the title's Start Game menu.
 - Added a second, self-rooted TacoShell route for THPS with its own profile, snapshot
-  store, lock and log, and save safety equivalent to the first qualified title: pre/post snapshots, a
+  store, lock and log, and save safety equivalent to the first qualified route: pre/post snapshots, a
   never-pruned baseline, digest-verified restore that refuses while the game runs, and
   a first-run bootstrap that does not weaken the refusal.
-- Proved the the first qualified title route stays byte-identical while THPS runs alongside it.
+- Proved the first qualified route stays byte-identical while THPS runs alongside it.
 - Verified one owner session on Steam Deck: launch from ES-DE Ports, steering, the
   B/5 action, audible sound effects, save/load across a fresh process, and a clean
   View + Menu return with no quit crash.
@@ -39,4 +39,4 @@ owner evidence; those are user-supplied or private, per `AGENTS.md` and `README.
 ## v0.1.0 — initial
 
 Firmware-free diagnostic session, launch and recovery, reproducible Linux packaging,
-and the qualified the first qualified title route. No public release was cut.
+and the first qualified route. No public release was cut.
