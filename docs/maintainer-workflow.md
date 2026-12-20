@@ -38,7 +38,11 @@ about macOS.
 `.github/workflows/platforms.yml` builds and tests on macOS weekly when `main`
 has changed, and on demand. There is no Windows target.
 
-There is no release workflow yet. One must call both `ci.yml` and
-`platforms.yml` with `uses:`, granting `actions: read` to the latter, and its
-publishing job must list both calls in `needs`, so that nothing is published
-after a failed check.
+`.github/workflows/release.yml` publishes a milestone's release. It runs on a
+`v*` tag push or by hand, requires the tag to equal `v$(cat VERSION)`, calls
+both `ci.yml` and `platforms.yml` with `uses:`, granting `actions: read` to the
+latter, and its publishing job lists both calls in `needs`, so nothing is
+published after a failed check. The package is built twice and must compare
+byte-identical, and `tests/package_contents.py` checks the archive's file list
+against CMake's `install()` directives. The release is created as a draft for a
+maintainer to publish.

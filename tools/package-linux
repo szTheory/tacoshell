@@ -71,9 +71,25 @@ umask 022
     "$cmake" --install "$build" --prefix "$install"
 } >&2
 
+contents="$root/tools/package-contents.txt"
+if [ ! -f "$contents" ]; then
+    printf '%s\n' "Missing package contents list: $contents" >&2
+    exit 1
+fi
+set --
+while IFS= read -r entry || [ -n "$entry" ]; do
+    case $entry in
+        ''|'#'*) continue ;;
+    esac
+    set -- "$@" "$entry"
+done < "$contents"
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' "Package contents list is empty: $contents" >&2
+    exit 1
+fi
+
 tar --format=ustar --owner=0 --group=0 --numeric-owner --mode=0755 \
-    --mtime="@$SOURCE_DATE_EPOCH" -cf "$work/package.tar" -C "$install" \
-    bin/tacoshell-diagnostic bin/tacoshell-launch share/doc/tacoshell/LICENSE
+    --mtime="@$SOURCE_DATE_EPOCH" -cf "$work/package.tar" -C "$install" "$@"
 gzip -n -9 -c "$work/package.tar"
 BUILD
 
