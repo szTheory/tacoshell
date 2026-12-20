@@ -334,7 +334,7 @@ def check_docker_command(tool, root):
     assert "--read-only" in command and command[-3:] == ["image", "inner", "arg"]
     assert not any(flag in command for flag in ("-v", "--volume", "--privileged"))
 
-    allowed = ["CMakeLists.txt", "include", "src", "tests/fixtures", "tests/scenarios",
+    allowed = ["CMakeLists.txt", "VERSION", "include", "src", "tests/fixtures", "tests/scenarios",
                "tests/retroarch_fault_core.c", "tools/retroarch-check", "tools/tacoshell-launch"]
     mounts = [command[i + 1] for i, value in enumerate(command) if value == "--mount"]
     assert mounts == [f"type=bind,source={root / path},target=/src/{path},readonly"
