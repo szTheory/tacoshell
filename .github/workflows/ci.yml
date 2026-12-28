@@ -92,9 +92,41 @@ jobs:
       - name: Prove the check can fail
         run: tools/retroarch-check --self-test
 
+  package:
+    name: Release package build (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Pre-pull the pinned build image
+        run: |
+          set -eu
+          image=$(sed -n "s/^build_image='\(.*\)'$/\1/p" tools/package-linux)
+          test -n "$image"
+          for attempt in 1 2 3 4; do
+            if docker pull --platform linux/amd64 "$image"; then exit 0; fi
+            echo "pull attempt $attempt failed; retrying" >&2
+            sleep $((attempt * 20))
+          done
+          echo "could not pull the pinned build image" >&2
+          exit 1
+      - name: Build the release package
+        run: tools/package-linux "$RUNNER_TEMP/package"
+      - name: The archive lists exactly the declared files
+        run: |
+          set -eu
+          tar -tzf "$RUNNER_TEMP/package/tacoshell-diagnostic-linux-x86_64.tar.gz" |
+            sort > "$RUNNER_TEMP/listed"
+          grep -vE '^[[:space:]]*(#|$)' tools/package-contents.txt |
+            sort > "$RUNNER_TEMP/declared"
+          diff "$RUNNER_TEMP/declared" "$RUNNER_TEMP/listed"
+
   ci:
     if: always()
-    needs: [private-paths, linux, retroarch]
+    needs: [private-paths, linux, retroarch, package]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

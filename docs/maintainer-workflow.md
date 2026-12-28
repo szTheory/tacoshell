@@ -33,7 +33,8 @@ publishing the original content or log.
 Pull requests are gated on Linux only, by the `ci` job in
 `.github/workflows/ci.yml`. It fails unless every job it needs succeeded, so a
 new pull-request job must be added to its `needs`. A Linux pass says nothing
-about macOS.
+about macOS. Pull requests also run the release package build, so a change that
+breaks `tools/package-linux` fails before any tag exists.
 
 `.github/workflows/platforms.yml` builds and tests on macOS weekly when `main`
 has changed, and on demand. There is no Windows target.

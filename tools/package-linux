@@ -71,7 +71,7 @@ umask 022
     "$cmake" --install "$build" --prefix "$install"
 } >&2
 
-contents="$root/tools/package-contents.txt"
+contents="$source/tools/package-contents.txt"
 if [ ! -f "$contents" ]; then
     printf '%s\n' "Missing package contents list: $contents" >&2
     exit 1
