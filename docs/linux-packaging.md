@@ -28,8 +28,11 @@ cmp first/tacoshell-diagnostic-linux-x86_64.tar.gz \
 
 On macOS, use `shasum -a 256` in place of `sha256sum`.
 
-The archive contains `bin/tacoshell-diagnostic`, `bin/tacoshell-launch` and
-`share/doc/tacoshell/LICENSE`.
+The archive contains `bin/tacoshell-diagnostic`, `bin/tacoshell-launch`,
+`bin/tacoshell-save` and `share/doc/tacoshell/LICENSE`. The list lives in
+`tools/package-contents.txt`; `tests/package_contents.py` checks it against
+CMake's `install()` directives, so a missing entry fails the build rather than
+shipping an incomplete archive.
 Extract with `tar -xzf tacoshell-diagnostic-linux-x86_64.tar.gz`. Use a Linux
 x86_64 host with compatible glibc and Python 3.9 or newer. See the
 [project README](../README.md) for both command lines and their inputs.

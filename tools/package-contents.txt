@@ -1,0 +1,12 @@
+# Every path the Linux diagnostic archive must contain, one per line.
+# tools/package-linux reads this list to build the tar, and
+# tests/package_contents.py checks it against CMakeLists.txt's install()
+# directives so a missing entry fails CI instead of shipping.
+#
+# Determinism alone is not completeness: the release workflow builds the
+# package twice and compares the two, which passes even when both omit a
+# file. v1.9.0 shipped without bin/tacoshell-save for exactly that reason.
+bin/tacoshell-diagnostic
+bin/tacoshell-launch
+bin/tacoshell-save
+share/doc/tacoshell/LICENSE

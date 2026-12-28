@@ -41,6 +41,10 @@ if(BUILD_TESTING)
     add_test(NAME public_tree COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/public_tree.py"
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-public-tree.sh")
+    add_test(NAME package_contents COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/package_contents.py"
+        "${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tools/package-contents.txt")
 endif()
 
 set(TACOSHELL_LIBRETRO_INCLUDE "" CACHE PATH "Directory containing the libretro.h used for the fixture adapter")
